@@ -32,6 +32,13 @@ pub struct Config {
     /// Named Docker volume for the data directory. Empty = no volume (data lost on `down --purge`).
     #[serde(default = "default_volume")]
     pub volume: String,
+    /// Command (and arguments) to run in the container instead of the image's default,
+    /// e.g. `["postgres", "-c", "fsync=off"]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+    /// Extra environment variables for the container.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub templates: BTreeMap<String, TemplateConfig>,
 }
@@ -40,7 +47,16 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct TemplateConfig {
     /// SQL files applied in order, relative to the directory holding pgm.toml.
+    #[serde(default)]
     pub seeds: Vec<PathBuf>,
+    /// Shell command run after the seeds, from the directory holding pgm.toml, with
+    /// DATABASE_URL pointing at the database being built (e.g. to run migrations).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Extra files the template depends on (globs, relative to pgm.toml), such as the
+    /// migrations `build` applies. Seeds, these files and `build` make up the version hash.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
     /// Number of databases to keep pre-created on standby.
     #[serde(default)]
     pub standby: u32,
@@ -152,13 +168,44 @@ impl Project {
         t.seeds.iter().map(|p| self.dir.join(p)).collect()
     }
 
-    /// Hash of the seed files' paths and contents; identifies a template version.
+    /// Files matched by a template's `inputs` globs, sorted.
+    pub fn input_paths(&self, t: &TemplateConfig) -> Result<Vec<PathBuf>> {
+        let mut out = vec![];
+        for pattern in &t.inputs {
+            let full = self.dir.join(pattern);
+            let matches: Vec<PathBuf> = glob::glob(&full.to_string_lossy())
+                .with_context(|| format!("bad input pattern {pattern}"))?
+                .filter_map(Result::ok)
+                .filter(|p| p.is_file())
+                .collect();
+            if matches.is_empty() {
+                bail!("input pattern {pattern} matches no files");
+            }
+            out.extend(matches);
+        }
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Hash of everything a template is built from: seed files, `inputs` files and the
+    /// `build` command. Identifies a template version.
     pub fn seed_hash(&self, t: &TemplateConfig) -> Result<String> {
         let mut h = Sha256::new();
         for (rel, abs) in t.seeds.iter().zip(self.seed_paths(t)) {
             h.update(rel.to_string_lossy().as_bytes());
             h.update([0]);
             h.update(file_digest(&abs)?);
+        }
+        for abs in self.input_paths(t)? {
+            h.update(b"input\0");
+            h.update(abs.strip_prefix(&self.dir).unwrap_or(&abs).to_string_lossy().as_bytes());
+            h.update([0]);
+            h.update(file_digest(&abs)?);
+        }
+        if let Some(build) = &t.build {
+            h.update(b"build\0");
+            h.update(build.as_bytes());
         }
         Ok(h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect())
     }

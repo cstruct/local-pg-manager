@@ -26,7 +26,13 @@ const GC_EVERY: Duration = Duration::from_secs(60);
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
-    Create { dir: PathBuf, template: String, name: Option<String> },
+    Create {
+        dir: PathBuf,
+        template: String,
+        name: Option<String>,
+        #[serde(default)]
+        replace: bool,
+    },
     Ping,
     Stop,
 }
@@ -152,7 +158,7 @@ fn handle(stream: UnixStream, project: &Project, wake: &Sender<()>, path: &Path,
             stop = true;
             Response { ok: true, ..Default::default() }
         }
-        Request::Create { dir, template, name } => match create(project, conn, &dir, &template, name) {
+        Request::Create { dir, template, name, replace } => match create(project, conn, &dir, &template, name, replace) {
             Ok(name) => {
                 let _ = wake.send(());
                 Response { ok: true, name: Some(name), ..Default::default() }
@@ -171,13 +177,13 @@ fn handle(stream: UnixStream, project: &Project, wake: &Sender<()>, path: &Path,
     Ok(())
 }
 
-fn create(daemon: &Project, conn: &Conn, dir: &Path, template: &str, name: Option<String>) -> Result<String> {
+fn create(daemon: &Project, conn: &Conn, dir: &Path, template: &str, name: Option<String>, replace: bool) -> Result<String> {
     let project = Project::load(dir)?;
     if project.config.container != daemon.config.container {
         bail!("{} uses container {}, not {}", dir.display(), project.config.container, daemon.config.container);
     }
     let started = Instant::now();
-    let name = Ops::with_conn(&project, conn.clone()).create(template, name, false)?;
+    let name = Ops::with_conn(&project, conn.clone()).create(template, name, replace, false)?;
     log(format!("created {name} for {} in {:?}", dir.display(), started.elapsed()));
     Ok(name)
 }

@@ -10,6 +10,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
+use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 pub enum Native {
@@ -165,19 +166,41 @@ impl<'a> Pg<'a> {
 
     /// Where the image keeps its data: its declared postgres VOLUME. postgres:18+ declares
     /// /var/lib/postgresql, older versions /var/lib/postgresql/data.
+    /// Images without a matching VOLUME (e.g. timescaledb-ha) get PGDATA's parent mounted,
+    /// which exists in the image with the right owner, unlike a not-yet-created PGDATA.
     fn data_mount(&self, image_id: &str) -> Result<String> {
-        let vols = run(Command::new("docker").args([
+        let out = run(Command::new("docker").args([
             "image",
             "inspect",
             "-f",
-            "{{range $k, $v := .Config.Volumes}}{{$k}}\n{{end}}",
+            "{{range $k, $v := .Config.Volumes}}VOLUME {{$k}}\n{{end}}{{range .Config.Env}}{{.}}\n{{end}}",
             image_id,
         ]))?;
-        Ok(vols
+        let pgdata = out.lines().find_map(|l| l.strip_prefix("PGDATA=")).unwrap_or("/var/lib/postgresql/data");
+        let volume = out
             .lines()
-            .find(|v| v.starts_with("/var/lib/postgresql"))
-            .unwrap_or("/var/lib/postgresql/data")
-            .to_owned())
+            .filter_map(|l| l.strip_prefix("VOLUME "))
+            .find(|v| pgdata == *v || pgdata.starts_with(&format!("{}/", v.trim_end_matches('/'))));
+        Ok(match volume {
+            Some(v) => v.to_owned(),
+            None => Path::new(pgdata).parent().unwrap_or(Path::new(pgdata)).to_string_lossy().into_owned(),
+        })
+    }
+
+    /// Fingerprint of everything `docker run` is given besides the image; a change means the
+    /// container has to be recreated.
+    fn run_config_label(&self) -> String {
+        let c = self.cfg;
+        let mut h = Sha256::new();
+        for part in [c.port.to_string(), c.user.clone(), c.password.clone(), c.volume.clone()]
+            .into_iter()
+            .chain(c.command.iter().cloned())
+            .chain(c.env.iter().map(|(k, v)| format!("{k}={v}")))
+        {
+            h.update(part.as_bytes());
+            h.update([0]);
+        }
+        h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
     }
 
     fn create_container(&self, image_id: &str) -> Result<()> {
@@ -188,11 +211,15 @@ impl<'a> Pg<'a> {
             .args(["-p", &format!("{}:5432", c.port)])
             .args(["-e", &format!("POSTGRES_USER={}", c.user)])
             .args(["-e", &format!("POSTGRES_PASSWORD={}", c.password)])
-            .args(["--label", "pgm=1"]);
+            .args(["--label", "pgm=1"])
+            .args(["--label", &format!("pgm.config={}", self.run_config_label())]);
+        for (k, v) in &c.env {
+            cmd.args(["-e", &format!("{k}={v}")]);
+        }
         if !c.volume.is_empty() {
             cmd.args(["-v", &format!("{}:{}", c.volume, self.data_mount(image_id)?)]);
         }
-        cmd.arg(image_id);
+        cmd.arg(image_id).args(&c.command);
         run(&mut cmd)?;
         Ok(())
     }
@@ -204,9 +231,23 @@ impl<'a> Pg<'a> {
         let image_id = self.resolve_image()?;
         let state = self.state()?;
         if state != ContainerState::Missing {
-            let current = run(Command::new("docker").args(["container", "inspect", "-f", "{{.Image}}", &c.container]))?;
-            if current.trim() != image_id {
-                eprintln!("image changed; recreating container {} (data volume is kept)", c.container);
+            let current = run(Command::new("docker").args([
+                "container",
+                "inspect",
+                "-f",
+                "{{.Image}} {{index .Config.Labels \"pgm.config\"}}",
+                &c.container,
+            ]))?;
+            let (image, label) = current.trim().split_once(' ').unwrap_or((current.trim(), ""));
+            let reason = if image != image_id {
+                Some("image changed")
+            } else if label != self.run_config_label() {
+                Some("container settings changed")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                eprintln!("{reason}; recreating container {} (data volume is kept)", c.container);
                 run(Command::new("docker").args(["rm", "-f", &c.container]))?;
                 self.create_container(&image_id)?;
                 return self.wait_ready();
@@ -332,6 +373,6 @@ impl<'a> Pg<'a> {
 
     pub fn url(&self, db: &str) -> String {
         let c = self.cfg;
-        format!("postgres://{}:{}@localhost:{}/{}", c.user, c.password, c.port, db)
+        format!("postgres://{}:{}@localhost:{}/{}?sslmode=disable", c.user, c.password, c.port, db)
     }
 }

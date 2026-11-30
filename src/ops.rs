@@ -28,6 +28,7 @@ use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind {
@@ -204,7 +205,21 @@ impl<'a> Ops<'a> {
     /// Make sure the template version matching the current seed files exists.
     pub fn ensure_template(&self, tpl: &str) -> Result<String> {
         let hash = self.hash(tpl)?;
-        if !self.inventory()?.iter().any(|d| d.kind == Kind::Template && d.is(tpl, &hash)) {
+        let built = |ops: &Self| -> Result<bool> {
+            Ok(ops.inventory()?.iter().any(|d| d.kind == Kind::Template && d.is(tpl, &hash)))
+        };
+        if built(self)? {
+            return Ok(hash);
+        }
+        // Within one process (the daemon), concurrent requests for an unbuilt version wait
+        // for a single build instead of each running the seeds and build command.
+        let version_lock = {
+            static BUILDS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+            let mut builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+            builds.entry(format!("{}/{tpl}/{hash}", self.project.config.container)).or_default().clone()
+        };
+        let _building = version_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !built(self)? {
             self.build_template(tpl, false)?;
         }
         Ok(hash)
@@ -230,6 +245,23 @@ impl<'a> Ops<'a> {
                 eprintln!("  applying {}", path.display());
                 self.pg.run_file(&build, &path)?;
             }
+            if let Some(cmd) = &tcfg.build {
+                eprintln!("  running {cmd}");
+                let out = Command::new("sh")
+                    .args(["-c", cmd])
+                    .current_dir(&self.project.dir)
+                    .env("DATABASE_URL", self.pg.url(&build))
+                    .env("PGM_DATABASE", &build)
+                    .stdin(Stdio::null())
+                    .output()
+                    .with_context(|| format!("running {cmd}"))?;
+                if !out.status.success() {
+                    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                    let tail: Vec<&str> = text.lines().rev().take(40).collect();
+                    let tail: Vec<&str> = tail.into_iter().rev().collect();
+                    bail!("build command failed ({}):\n{}", out.status, tail.join("\n"));
+                }
+            }
             self.pg.exec(&build, "ANALYZE;")
         })();
         if let Err(e) = seeded {
@@ -253,10 +285,13 @@ impl<'a> Ops<'a> {
         self.pg.exec(
             "postgres",
             &format!(
-                "ALTER DATABASE {b} RENAME TO {t};\n\
+                // Anything the build left connected would block the rename and every clone.
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = {bl};\n\
+                 ALTER DATABASE {b} RENAME TO {t};\n\
                  ALTER DATABASE {t} WITH IS_TEMPLATE true ALLOW_CONNECTIONS false;\n\
                  COMMENT ON DATABASE {t} IS {c};",
                 b = ident(&build),
+                bl = literal(&build),
                 t = ident(&tdb),
                 c = literal(&format!("pgm:template:{tpl}:{hash}")),
             ),
@@ -397,7 +432,8 @@ impl<'a> Ops<'a> {
     }
 
     /// Hand out a database for `tpl`, preferring a pre-created standby.
-    pub fn create(&self, tpl: &str, name: Option<String>, refill: bool) -> Result<String> {
+    /// With `replace`, an existing pgm-created database of the same name is dropped first.
+    pub fn create(&self, tpl: &str, name: Option<String>, replace: bool, refill: bool) -> Result<String> {
         validate_name(tpl)?;
         let tcfg = self.project.template(tpl)?;
         let name = match name {
@@ -410,7 +446,11 @@ impl<'a> Ops<'a> {
             &format!("SELECT 1 FROM pg_database WHERE datname = {};", literal(&name)),
         )?;
         if !exists.is_empty() {
-            bail!("database {name} already exists");
+            let ours = self.inventory()?.into_iter().any(|d| d.name == name && matches!(d.kind, Kind::Database { .. }));
+            if !(replace && ours) {
+                bail!("database {name} already exists");
+            }
+            self.drop_db(&name)?;
         }
         self.register()?;
         let hash = self.ensure_template(tpl)?;

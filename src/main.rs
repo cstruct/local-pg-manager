@@ -54,6 +54,9 @@ enum Cmd {
         /// Don't refill the standby pool in the background afterwards.
         #[arg(long)]
         no_refill: bool,
+        /// Drop an existing pgm-created database of the same name first.
+        #[arg(long)]
+        replace: bool,
     },
     /// Drop databases created with `pgm create`.
     Drop {
@@ -168,7 +171,7 @@ fn run(cli: Cli) -> Result<()> {
                 Ok(abs.strip_prefix(&project.dir).map(PathBuf::from).unwrap_or(abs))
             })
             .collect::<Result<Vec<_>>>()?;
-        project.config.templates.insert(name.clone(), TemplateConfig { seeds, standby: *standby });
+        project.config.templates.insert(name.clone(), TemplateConfig { seeds, standby: *standby, build: None, inputs: vec![] });
         project.save()?;
         eprintln!("added template {name} to {CONFIG_FILE}");
         let ops = Ops::new(&project);
@@ -265,14 +268,19 @@ fn run(cli: Cli) -> Result<()> {
             ops.sync()?;
         }
         Cmd::Status { all_worktrees } => status(&ops, all_worktrees)?,
-        Cmd::Create { template, name, output, no_refill } => {
-            let req = daemon::Request::Create { dir: project.dir.clone(), template: template.clone(), name: name.clone() };
+        Cmd::Create { template, name, output, no_refill, replace } => {
+            let req = daemon::Request::Create {
+                dir: project.dir.clone(),
+                template: template.clone(),
+                name: name.clone(),
+                replace,
+            };
             let name = match daemon::request(&project, &req)? {
                 Some(daemon::Response { ok: true, name: Some(name), .. }) => name,
                 Some(resp) => bail!("{}", resp.error.unwrap_or_else(|| "daemon returned no database".into())),
                 None => {
                     ops.pg.require_running()?;
-                    ops.create(&template, name, !no_refill)?
+                    ops.create(&template, name, replace, !no_refill)?
                 }
             };
             match output {
