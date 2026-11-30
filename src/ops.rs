@@ -21,7 +21,7 @@
 //! `pgm create` calls never hand out the same database.
 
 use crate::config::{Project, validate_name};
-use crate::docker::Pg;
+use crate::docker::{Conn, Pg};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -114,6 +114,10 @@ pub struct Ops<'a> {
 impl<'a> Ops<'a> {
     pub fn new(project: &'a Project) -> Self {
         Ops { project, pg: Pg::new(project) }
+    }
+
+    pub fn with_conn(project: &'a Project, conn: Conn) -> Self {
+        Ops { project, pg: Pg::with_conn(project, conn) }
     }
 
     pub fn owner(&self) -> String {
@@ -263,8 +267,13 @@ impl<'a> Ops<'a> {
 
     /// Bring the standby pool of the current version of `tpl` to its configured size.
     pub fn fill(&self, tpl: &str) -> Result<()> {
-        let want = self.project.template(tpl)?.standby as usize;
-        let hash = self.hash(tpl)?;
+        let want = self.project.template(tpl)?.standby;
+        self.fill_version(tpl, &self.hash(tpl)?, want)
+    }
+
+    /// Bring the standby pool of one template version to `want` databases.
+    pub fn fill_version(&self, tpl: &str, hash: &str, want: u32) -> Result<()> {
+        let (hash, want) = (hash.to_owned(), want as usize);
         let _lock = self.lock()?;
         let inv = self.inventory()?;
         if !inv.iter().any(|d| d.kind == Kind::Template && d.is(tpl, &hash)) {

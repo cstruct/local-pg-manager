@@ -1,15 +1,34 @@
-//! Thin wrapper around the `docker` CLI and `psql` running inside the container.
+//! Thin wrapper around the `docker` CLI and Postgres.
+//!
+//! Statements against the `postgres` database go over a native connection to the published
+//! port (about a millisecond each). If that can't be established, and for other databases and
+//! seed files, `psql` runs inside the container via `docker exec`.
 
 use crate::config::{Config, ImageSource, Project};
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub enum Native {
+    Untried,
+    Connected(Box<postgres::Client>),
+    Failed(Instant),
+}
+
+/// A lazily opened native connection, shareable between `Pg` instances of the same container.
+pub type Conn = Arc<Mutex<Native>>;
+
+pub fn new_conn() -> Conn {
+    Arc::new(Mutex::new(Native::Untried))
+}
 
 pub struct Pg<'a> {
     pub cfg: &'a Config,
     project: &'a Project,
+    conn: Conn,
 }
 
 #[derive(Debug, PartialEq)]
@@ -29,7 +48,57 @@ fn run(cmd: &mut Command) -> Result<String> {
 
 impl<'a> Pg<'a> {
     pub fn new(project: &'a Project) -> Self {
-        Pg { cfg: &project.config, project }
+        Self::with_conn(project, new_conn())
+    }
+
+    pub fn with_conn(project: &'a Project, conn: Conn) -> Self {
+        Pg { cfg: &project.config, project, conn }
+    }
+
+    /// Run `sql` natively if possible. Statements are separated by `;\n` and run one at a
+    /// time, since e.g. CREATE DATABASE can't share a simple-query string with others.
+    /// Returns None when no native connection is available.
+    fn native_query(&self, sql: &str) -> Option<Result<Vec<Vec<String>>>> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let retry = match &*guard {
+            Native::Untried => true,
+            Native::Connected(c) => c.is_closed(),
+            Native::Failed(at) => at.elapsed() > Duration::from_secs(30),
+        };
+        if retry {
+            let c = self.cfg;
+            let quote = |s: &str| format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"));
+            let params = format!(
+                "host=127.0.0.1 port={} user={} password={} dbname=postgres connect_timeout=2 application_name=pgm",
+                c.port,
+                quote(&c.user),
+                quote(&c.password)
+            );
+            *guard = match postgres::Client::connect(&params, postgres::NoTls) {
+                Ok(client) => Native::Connected(Box::new(client)),
+                Err(_) => Native::Failed(Instant::now()),
+            };
+        }
+        let Native::Connected(client) = &mut *guard else { return None };
+        let mut rows = vec![];
+        for stmt in sql.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+            match client.simple_query(stmt) {
+                Ok(msgs) => rows.extend(msgs.into_iter().filter_map(|m| match m {
+                    postgres::SimpleQueryMessage::Row(r) => {
+                        Some((0..r.len()).map(|i| r.get(i).unwrap_or("").to_owned()).collect())
+                    }
+                    _ => None,
+                })),
+                Err(e) => {
+                    let msg = match e.as_db_error() {
+                        Some(db) => format!("ERROR:  {}", db.message()),
+                        None => e.to_string(),
+                    };
+                    return Some(Err(anyhow::anyhow!(msg)));
+                }
+            }
+        }
+        Some(Ok(rows))
     }
 
     pub fn state(&self) -> Result<ContainerState> {
@@ -215,6 +284,11 @@ impl<'a> Pg<'a> {
     /// Run SQL (possibly several statements, each in its own implicit transaction) and return
     /// unaligned, tab-separated tuples.
     pub fn query(&self, db: &str, sql: &str) -> Result<Vec<Vec<String>>> {
+        if db == "postgres"
+            && let Some(res) = self.native_query(sql)
+        {
+            return res;
+        }
         let mut child = self
             .psql_cmd(db)
             .args(["-A", "-t", "-F", "\t", "-f", "-"])

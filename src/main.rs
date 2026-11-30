@@ -1,4 +1,5 @@
 mod config;
+mod daemon;
 mod docker;
 mod ops;
 
@@ -22,8 +23,12 @@ enum Cmd {
     /// Write a default pgm.toml in the current directory.
     Init,
     /// Start the container, build missing/stale templates and fill standby pools.
-    Up,
-    /// Stop the container.
+    Up {
+        /// Don't start the background daemon.
+        #[arg(long)]
+        no_daemon: bool,
+    },
+    /// Stop the daemon and the container.
     Down {
         /// Also remove the container and its data volume.
         #[arg(long)]
@@ -74,6 +79,9 @@ enum Cmd {
     Psql { name: Option<String> },
     /// Top up standby pools (all templates, or the one given).
     Fill { template: Option<String> },
+    /// Manage the background daemon that keeps pools filled and serves `create` instantly.
+    #[command(subcommand)]
+    Daemon(DaemonCmd),
     /// Manage templates.
     #[command(subcommand, alias = "t")]
     Template(TemplateCmd),
@@ -100,6 +108,18 @@ enum TemplateCmd {
     /// List templates.
     #[command(alias = "ls")]
     List,
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Start the daemon in the background (`pgm up` does this for you).
+    Start,
+    /// Stop the daemon.
+    Stop,
+    /// Show whether the daemon is running.
+    Status,
+    /// Run the daemon in the foreground.
+    Run,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -197,12 +217,41 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Init | Cmd::Template(TemplateCmd::Add { .. } | TemplateCmd::Standby { .. } | TemplateCmd::Rm { .. }) => {
             unreachable!()
         }
-        Cmd::Up => {
+        Cmd::Up { no_daemon } => {
             ops.pg.ensure_running()?;
             ops.sync()?;
+            if !no_daemon {
+                let pid = daemon::start_detached(&project)?;
+                eprintln!("daemon running (pid {pid})");
+            }
             eprintln!("postgres ready at {}", ops.pg.url(""));
         }
+        Cmd::Daemon(cmd) => match cmd {
+            DaemonCmd::Start => {
+                ops.pg.require_running()?;
+                let pid = daemon::start_detached(&project)?;
+                eprintln!("daemon running (pid {pid}), log: {}", daemon::log_path(&project).display());
+            }
+            DaemonCmd::Stop => {
+                if daemon::stop(&project)? {
+                    eprintln!("daemon stopped");
+                } else {
+                    eprintln!("daemon not running");
+                }
+            }
+            DaemonCmd::Status => match daemon::running_pid(&project) {
+                Some(pid) => println!("running (pid {pid}), log: {}", daemon::log_path(&project).display()),
+                None => {
+                    println!("not running");
+                    std::process::exit(1);
+                }
+            },
+            DaemonCmd::Run => daemon::run(project.clone())?,
+        },
         Cmd::Down { purge } => {
+            if daemon::stop(&project)? {
+                eprintln!("daemon stopped");
+            }
             if purge {
                 ops.pg.remove(true)?;
                 eprintln!("removed container and volume");
@@ -217,8 +266,15 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Status { all_worktrees } => status(&ops, all_worktrees)?,
         Cmd::Create { template, name, output, no_refill } => {
-            ops.pg.require_running()?;
-            let name = ops.create(&template, name, !no_refill)?;
+            let req = daemon::Request::Create { dir: project.dir.clone(), template: template.clone(), name: name.clone() };
+            let name = match daemon::request(&project, &req)? {
+                Some(daemon::Response { ok: true, name: Some(name), .. }) => name,
+                Some(resp) => bail!("{}", resp.error.unwrap_or_else(|| "daemon returned no database".into())),
+                None => {
+                    ops.pg.require_running()?;
+                    ops.create(&template, name, !no_refill)?
+                }
+            };
             match output {
                 Output::Url => println!("{}", ops.pg.url(&name)),
                 Output::Name => println!("{name}"),
@@ -298,6 +354,11 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
     let state = ops.pg.state()?;
     writeln!(out, "container  {} ({:?}, {}, port {})", c.container, state, ops.project.image_source(), c.port)?;
     writeln!(out, "worktree   {}", ops.owner())?;
+    let daemon = match daemon::running_pid(ops.project) {
+        Some(pid) => format!("running (pid {pid})"),
+        None => "not running".into(),
+    };
+    writeln!(out, "daemon     {daemon}")?;
     if state == ContainerState::Running {
         let summary = ops.summary()?;
         if summary.is_empty() {

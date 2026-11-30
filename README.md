@@ -30,8 +30,9 @@ pgm drop my_feature                                  # or: pgm drop --all [--tem
 | Command | |
 |---|---|
 | `pgm init` | Write a default `pgm.toml` |
-| `pgm up` | Pull or build the image, start the container (recreating it if the image changed), then `sync` |
-| `pgm down [--purge]` | Stop the container. `--purge` also removes the container and its data volume |
+| `pgm up [--no-daemon]` | Pull or build the image, start the container (recreating it if the image changed), `sync`, then start the daemon |
+| `pgm down [--purge]` | Stop the daemon and the container. `--purge` also removes the container and its data volume |
+| `pgm daemon start\|stop\|status\|run` | Manage the background daemon (`run` = foreground) |
 | `pgm sync` | Build the template versions for the current seed files, top up standby pools, then `gc` |
 | `pgm status [-A]` | Show the container, templates, standby counts and this worktree's databases (`-A`: every worktree's) |
 | `pgm create <template> [name] [-o url\|name] [--no-refill]` | Create a database and print its URL |
@@ -104,6 +105,26 @@ names the same `container`. Since `pgm.toml` is usually checked in, this happens
 - Database names are global to the container, so an explicit `pgm create app mydb` in two worktrees
   will collide. Auto-generated names won't.
 
+## Daemon
+
+`pgm up` starts one background daemon per container, shared by every worktree, and `pgm down`
+stops it. While it runs:
+
+- **`pgm create` is served by the daemon in about 10ms.** It claims a standby over a persistent
+  native Postgres connection. Without a daemon, `create` does the work itself, which takes about
+  0.3s with a standby available.
+- **Pools stay full on their own.** The daemon refills immediately after each claim, and checks
+  every 2 seconds anyway.
+- **Seed edits are picked up in the background.** Every 2 seconds it re-checks each registered
+  worktree's seed files (cached by modification time and size, so large dumps aren't re-read)
+  and builds new template versions before you ask for them. A build that fails isn't retried
+  until the seed files change again. The error is in the log.
+- If worktrees share a template version but set different `standby` counts, the largest wins.
+- `gc` runs every minute.
+
+Socket and log: `$TMPDIR/pgm-<container>.sock` and `$TMPDIR/pgm-<container>.log`. After
+rebuilding `pgm`, restart the daemon with `pgm daemon stop && pgm daemon start`.
+
 ## How it works
 
 - **Templates.** Each seed set is applied to a scratch database (`pgm_build_*`). Only once every
@@ -119,7 +140,11 @@ names the same `container`. Since `pgm.toml` is usually checked in, this happens
 - **No state file.** Each database's kind and template are stored in its `COMMENT ON DATABASE`
   (`pgm:template:<tpl>:<hash>`, `pgm:standby:…`, `pgm:db:<tpl>:<hash>:<worktree>`), so Postgres
   itself is the source of truth.
+- Statements on the `postgres` database use a native connection to the published port. Seed
+  files and anything else go through `psql` inside the container (`docker exec`), so seeds can
+  use psql meta-commands.
 - Pool refills and template swaps are serialized with a lock file (`$TMPDIR/pgm-<container>.lock`).
 
-There is no daemon. Pools are kept topped up by `up`, `sync`, `fill`, and after every `create`.
+Without the daemon, pools are topped up by `up`, `sync`, `fill`, and a background
+`pgm fill` after every `create`.
 The lock and log in `$TMPDIR` are per container, so every worktree shares them.

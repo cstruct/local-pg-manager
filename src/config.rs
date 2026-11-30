@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 
 pub const CONFIG_FILE: &str = "pgm.toml";
@@ -84,6 +85,7 @@ impl std::fmt::Display for ImageSource {
 }
 
 /// A loaded config together with the directory it lives in.
+#[derive(Clone)]
 pub struct Project {
     pub dir: PathBuf,
     pub config: Config,
@@ -150,15 +152,13 @@ impl Project {
         t.seeds.iter().map(|p| self.dir.join(p)).collect()
     }
 
-    /// Hash of the seed files' paths and contents; used to detect stale templates.
+    /// Hash of the seed files' paths and contents; identifies a template version.
     pub fn seed_hash(&self, t: &TemplateConfig) -> Result<String> {
         let mut h = Sha256::new();
         for (rel, abs) in t.seeds.iter().zip(self.seed_paths(t)) {
-            let data = std::fs::read(&abs).with_context(|| format!("reading seed file {}", abs.display()))?;
             h.update(rel.to_string_lossy().as_bytes());
             h.update([0]);
-            h.update((data.len() as u64).to_le_bytes());
-            h.update(&data);
+            h.update(file_digest(&abs)?);
         }
         Ok(h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect())
     }
@@ -167,6 +167,36 @@ impl Project {
     pub fn lock_path(&self) -> PathBuf {
         std::env::temp_dir().join(format!("pgm-{}.lock", self.config.container))
     }
+}
+
+/// SHA-256 of a file, cached by (path, mtime, size) so the daemon can re-check seed files
+/// every few seconds without re-reading large dumps.
+fn file_digest(path: &Path) -> Result<[u8; 32]> {
+    type Key = (PathBuf, std::time::SystemTime, u64);
+    type Cache = HashMap<PathBuf, (Key, [u8; 32])>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let meta = std::fs::metadata(path).with_context(|| format!("reading seed file {}", path.display()))?;
+    let key: Key = (path.to_path_buf(), meta.modified()?, meta.len());
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = cache.get_or_insert_with(HashMap::new);
+    if let Some((k, d)) = cache.get(path)
+        && *k == key
+    {
+        return Ok(*d);
+    }
+    let mut h = Sha256::new();
+    let mut f = std::fs::File::open(path).with_context(|| format!("reading seed file {}", path.display()))?;
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        let n = std::io::Read::read(&mut f, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    let d: [u8; 32] = h.finalize().into();
+    cache.insert(path.to_path_buf(), (key, d));
+    Ok(d)
 }
 
 /// Names end up inside Postgres identifiers, so keep them simple and short.
