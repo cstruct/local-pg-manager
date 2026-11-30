@@ -2,8 +2,8 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 pub const CONFIG_FILE: &str = "pgm.toml";
 
@@ -88,7 +88,10 @@ impl Default for Config {
 /// Where the container's image comes from.
 pub enum ImageSource {
     Image(String),
-    Dockerfile { dockerfile: PathBuf, context: PathBuf },
+    Dockerfile {
+        dockerfile: PathBuf,
+        context: PathBuf,
+    },
 }
 
 impl std::fmt::Display for ImageSource {
@@ -117,23 +120,34 @@ impl Project {
                 return Project::load(dir);
             }
         }
-        bail!("no {CONFIG_FILE} found in {} or any parent directory (run `pgm init`)", cwd.display())
+        bail!(
+            "no {CONFIG_FILE} found in {} or any parent directory (run `pgm init`)",
+            cwd.display()
+        )
     }
 
     pub fn load(dir: &Path) -> Result<Project> {
         let path = dir.join(CONFIG_FILE);
-        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-        let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let config: Config =
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         for name in config.templates.keys() {
             validate_name(name)?;
         }
         if config.image.is_some() && config.dockerfile.is_some() {
-            bail!("{}: set either `image` or `dockerfile`, not both", path.display());
+            bail!(
+                "{}: set either `image` or `dockerfile`, not both",
+                path.display()
+            );
         }
         if config.context.is_some() && config.dockerfile.is_none() {
             bail!("{}: `context` requires `dockerfile`", path.display());
         }
-        Ok(Project { dir: dir.to_path_buf(), config })
+        Ok(Project {
+            dir: dir.to_path_buf(),
+            config,
+        })
     }
 
     pub fn save(&self) -> Result<()> {
@@ -149,9 +163,15 @@ impl Project {
                 let dockerfile = self.dir.join(df);
                 let context = match &c.context {
                     Some(ctx) => self.dir.join(ctx),
-                    None => dockerfile.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.clone()),
+                    None => dockerfile
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| self.dir.clone()),
                 };
-                ImageSource::Dockerfile { dockerfile, context }
+                ImageSource::Dockerfile {
+                    dockerfile,
+                    context,
+                }
             }
             None => ImageSource::Image(c.image.clone().unwrap_or_else(|| DEFAULT_IMAGE.into())),
         }
@@ -199,7 +219,12 @@ impl Project {
         }
         for abs in self.input_paths(t)? {
             h.update(b"input\0");
-            h.update(abs.strip_prefix(&self.dir).unwrap_or(&abs).to_string_lossy().as_bytes());
+            h.update(
+                abs.strip_prefix(&self.dir)
+                    .unwrap_or(&abs)
+                    .to_string_lossy()
+                    .as_bytes(),
+            );
             h.update([0]);
             h.update(file_digest(&abs)?);
         }
@@ -207,7 +232,11 @@ impl Project {
             h.update(b"build\0");
             h.update(build.as_bytes());
         }
-        Ok(h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect())
+        Ok(h.finalize()
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// Lock file used to serialize pool refills for this container.
@@ -222,7 +251,8 @@ fn file_digest(path: &Path) -> Result<[u8; 32]> {
     type Key = (PathBuf, std::time::SystemTime, u64);
     type Cache = HashMap<PathBuf, (Key, [u8; 32])>;
     static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
-    let meta = std::fs::metadata(path).with_context(|| format!("reading seed file {}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("reading seed file {}", path.display()))?;
     let key: Key = (path.to_path_buf(), meta.modified()?, meta.len());
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
@@ -232,7 +262,8 @@ fn file_digest(path: &Path) -> Result<[u8; 32]> {
         return Ok(*d);
     }
     let mut h = Sha256::new();
-    let mut f = std::fs::File::open(path).with_context(|| format!("reading seed file {}", path.display()))?;
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("reading seed file {}", path.display()))?;
     let mut buf = vec![0u8; 1 << 16];
     loop {
         let n = std::io::Read::read(&mut f, &mut buf)?;
@@ -251,7 +282,9 @@ pub fn validate_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 40
         && name.starts_with(|c: char| c.is_ascii_lowercase())
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if !ok {
         bail!("invalid name `{name}`: use 1-40 chars of [a-z0-9_], starting with a letter");
     }

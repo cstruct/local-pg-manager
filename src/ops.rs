@@ -57,7 +57,9 @@ pub fn template_db(tpl: &str, hash: &str) -> String {
 }
 
 fn rand_suffix() -> String {
-    let mut n = std::collections::hash_map::RandomState::new().build_hasher().finish();
+    let mut n = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
     let alphabet = b"abcdefghijklmnopqrstuvwxyz0123456789";
     (0..8)
         .map(|_| {
@@ -89,7 +91,9 @@ pub fn validate_db_name(name: &str) -> Result<()> {
     let ok = !name.is_empty()
         && name.len() <= 63
         && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
-        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
     if !ok {
         bail!("invalid database name `{name}`: use 1-63 chars of [a-z0-9_]");
     }
@@ -114,11 +118,17 @@ pub struct Ops<'a> {
 
 impl<'a> Ops<'a> {
     pub fn new(project: &'a Project) -> Self {
-        Ops { project, pg: Pg::new(project) }
+        Ops {
+            project,
+            pg: Pg::new(project),
+        }
     }
 
     pub fn with_conn(project: &'a Project, conn: Conn) -> Self {
-        Ops { project, pg: Pg::with_conn(project, conn) }
+        Ops {
+            project,
+            pg: Pg::with_conn(project, conn),
+        }
     }
 
     pub fn owner(&self) -> String {
@@ -140,21 +150,39 @@ impl<'a> Ops<'a> {
         )?;
         let mut out = vec![];
         for row in rows {
-            let [name, comment] = <[String; 2]>::try_from(row).map_err(|r| anyhow::anyhow!("bad row {r:?}"))?;
+            let [name, comment] =
+                <[String; 2]>::try_from(row).map_err(|r| anyhow::anyhow!("bad row {r:?}"))?;
             let parts: Vec<&str> = comment.splitn(5, ':').collect();
             let (kind, template, hash) = match parts.as_slice() {
                 ["pgm", "template", t, h] => (Kind::Template, t, *h),
                 ["pgm", "standby", t, h] if name.starts_with("pgm_sb_") => (Kind::Standby, t, *h),
                 // Mid-claim: renamed but comment not yet updated.
                 ["pgm", "standby", t, h] => (Kind::Database { owner: None }, t, *h),
-                ["pgm", "building", t, h, pid] => (Kind::Building { pid: pid.parse().ok() }, t, *h),
-                ["pgm", "db", t, h, owner] => (Kind::Database { owner: Some(owner.to_string()) }, t, *h),
+                ["pgm", "building", t, h, pid] => (
+                    Kind::Building {
+                        pid: pid.parse().ok(),
+                    },
+                    t,
+                    *h,
+                ),
+                ["pgm", "db", t, h, owner] => (
+                    Kind::Database {
+                        owner: Some(owner.to_string()),
+                    },
+                    t,
+                    *h,
+                ),
                 // Pre-versioning tags: unusable as templates/standbys, so gc will drop them.
                 ["pgm", "db", t, ..] => (Kind::Database { owner: None }, t, ""),
                 ["pgm", "template" | "standby", t, ..] => (Kind::Standby, t, ""),
                 _ => continue,
             };
-            out.push(Db { template: template.to_string(), hash: hash.to_string(), name, kind });
+            out.push(Db {
+                template: template.to_string(),
+                hash: hash.to_string(),
+                name,
+                kind,
+            });
         }
         Ok(out)
     }
@@ -206,7 +234,10 @@ impl<'a> Ops<'a> {
     pub fn ensure_template(&self, tpl: &str) -> Result<String> {
         let hash = self.hash(tpl)?;
         let built = |ops: &Self| -> Result<bool> {
-            Ok(ops.inventory()?.iter().any(|d| d.kind == Kind::Template && d.is(tpl, &hash)))
+            Ok(ops
+                .inventory()?
+                .iter()
+                .any(|d| d.kind == Kind::Template && d.is(tpl, &hash)))
         };
         if built(self)? {
             return Ok(hash);
@@ -216,7 +247,10 @@ impl<'a> Ops<'a> {
         let version_lock = {
             static BUILDS: Mutex<BTreeMap<String, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
             let mut builds = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
-            builds.entry(format!("{}/{tpl}/{hash}", self.project.config.container)).or_default().clone()
+            builds
+                .entry(format!("{}/{tpl}/{hash}", self.project.config.container))
+                .or_default()
+                .clone()
         };
         let _building = version_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !built(self)? {
@@ -256,10 +290,18 @@ impl<'a> Ops<'a> {
                     .output()
                     .with_context(|| format!("running {cmd}"))?;
                 if !out.status.success() {
-                    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+                    let text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
                     let tail: Vec<&str> = text.lines().rev().take(40).collect();
                     let tail: Vec<&str> = tail.into_iter().rev().collect();
-                    bail!("build command failed ({}):\n{}", out.status, tail.join("\n"));
+                    bail!(
+                        "build command failed ({}):\n{}",
+                        out.status,
+                        tail.join("\n")
+                    );
                 }
             }
             self.pg.exec(&build, "ANALYZE;")
@@ -270,14 +312,21 @@ impl<'a> Ops<'a> {
         }
 
         let _lock = self.lock()?;
-        let existing: Vec<Db> = self.inventory()?.into_iter().filter(|d| d.is(tpl, &hash)).collect();
+        let existing: Vec<Db> = self
+            .inventory()?
+            .into_iter()
+            .filter(|d| d.is(tpl, &hash))
+            .collect();
         if existing.iter().any(|d| d.kind == Kind::Template) {
             if !force {
                 // Another worktree built the same version while we were seeding.
                 self.drop_db(&build)?;
                 return Ok(());
             }
-            for db in existing.iter().filter(|d| matches!(d.kind, Kind::Template | Kind::Standby)) {
+            for db in existing
+                .iter()
+                .filter(|d| matches!(d.kind, Kind::Template | Kind::Standby))
+            {
                 self.drop_db(&db.name)?;
             }
         }
@@ -311,10 +360,16 @@ impl<'a> Ops<'a> {
         let (hash, want) = (hash.to_owned(), want as usize);
         let _lock = self.lock()?;
         let inv = self.inventory()?;
-        if !inv.iter().any(|d| d.kind == Kind::Template && d.is(tpl, &hash)) {
+        if !inv
+            .iter()
+            .any(|d| d.kind == Kind::Template && d.is(tpl, &hash))
+        {
             bail!("template {tpl} ({hash}) is not built (run `pgm sync`)");
         }
-        let have: Vec<&Db> = inv.iter().filter(|d| d.kind == Kind::Standby && d.is(tpl, &hash)).collect();
+        let have: Vec<&Db> = inv
+            .iter()
+            .filter(|d| d.kind == Kind::Standby && d.is(tpl, &hash))
+            .collect();
         for db in have.iter().skip(want) {
             self.drop_db(&db.name)?;
         }
@@ -340,7 +395,11 @@ impl<'a> Ops<'a> {
     /// Refill pools in a detached child process so `create` returns immediately.
     pub fn fill_in_background(&self, tpl: &str) {
         let log = std::env::temp_dir().join(format!("pgm-{}.log", self.project.config.container));
-        let stderr = File::options().create(true).append(true).open(&log).map(Stdio::from);
+        let stderr = File::options()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .map(Stdio::from);
         let spawned = std::env::current_exe().and_then(|exe| {
             Command::new(exe)
                 .args(["fill", tpl])
@@ -370,19 +429,32 @@ impl<'a> Ops<'a> {
     }
 
     fn live(&self) -> Result<Live> {
-        let mut live = Live { versions: BTreeSet::new(), keep_all: BTreeSet::new(), projects: BTreeSet::new() };
+        let mut live = Live {
+            versions: BTreeSet::new(),
+            keep_all: BTreeSet::new(),
+            projects: BTreeSet::new(),
+        };
         for dir in self.projects()? {
             let path = Path::new(&dir);
             let project = if path == self.project.dir {
                 None
             } else if !path.join(crate::config::CONFIG_FILE).is_file() {
-                eprintln!("forgetting {dir} (no {} there any more)", crate::config::CONFIG_FILE);
-                self.pg.exec("postgres", &format!("DELETE FROM pgm_projects WHERE dir = {};", literal(&dir)))?;
+                eprintln!(
+                    "forgetting {dir} (no {} there any more)",
+                    crate::config::CONFIG_FILE
+                );
+                self.pg.exec(
+                    "postgres",
+                    &format!("DELETE FROM pgm_projects WHERE dir = {};", literal(&dir)),
+                )?;
                 continue;
             } else {
                 let p = Project::load(path).with_context(|| format!("loading project {dir}"))?;
                 if p.config.container != self.project.config.container {
-                    self.pg.exec("postgres", &format!("DELETE FROM pgm_projects WHERE dir = {};", literal(&dir)))?;
+                    self.pg.exec(
+                        "postgres",
+                        &format!("DELETE FROM pgm_projects WHERE dir = {};", literal(&dir)),
+                    )?;
                     continue;
                 }
                 Some(p)
@@ -408,7 +480,9 @@ impl<'a> Ops<'a> {
         let mut orphaned = vec![];
         for db in self.inventory()? {
             let needed = live.keep_all.contains(&db.template)
-                || live.versions.contains(&(db.template.clone(), db.hash.clone()));
+                || live
+                    .versions
+                    .contains(&(db.template.clone(), db.hash.clone()));
             match &db.kind {
                 Kind::Template | Kind::Standby if !needed => {
                     eprintln!("gc: dropping unused {}", db.name);
@@ -433,7 +507,13 @@ impl<'a> Ops<'a> {
 
     /// Hand out a database for `tpl`, preferring a pre-created standby.
     /// With `replace`, an existing pgm-created database of the same name is dropped first.
-    pub fn create(&self, tpl: &str, name: Option<String>, replace: bool, refill: bool) -> Result<String> {
+    pub fn create(
+        &self,
+        tpl: &str,
+        name: Option<String>,
+        replace: bool,
+        refill: bool,
+    ) -> Result<String> {
         validate_name(tpl)?;
         let tcfg = self.project.template(tpl)?;
         let name = match name {
@@ -443,10 +523,16 @@ impl<'a> Ops<'a> {
         validate_db_name(&name)?;
         let exists = self.pg.query(
             "postgres",
-            &format!("SELECT 1 FROM pg_database WHERE datname = {};", literal(&name)),
+            &format!(
+                "SELECT 1 FROM pg_database WHERE datname = {};",
+                literal(&name)
+            ),
         )?;
         if !exists.is_empty() {
-            let ours = self.inventory()?.into_iter().any(|d| d.name == name && matches!(d.kind, Kind::Database { .. }));
+            let ours = self
+                .inventory()?
+                .into_iter()
+                .any(|d| d.name == name && matches!(d.kind, Kind::Database { .. }));
             if !(replace && ours) {
                 bail!("database {name} already exists");
             }
@@ -456,11 +542,22 @@ impl<'a> Ops<'a> {
         let hash = self.ensure_template(tpl)?;
 
         let mut claimed = false;
-        for sb in self.inventory()?.iter().filter(|d| d.kind == Kind::Standby && d.is(tpl, &hash)) {
+        for sb in self
+            .inventory()?
+            .iter()
+            .filter(|d| d.kind == Kind::Standby && d.is(tpl, &hash))
+        {
             // Rename is atomic: if another process claimed this one first, it no longer exists.
             if self
                 .pg
-                .exec("postgres", &format!("ALTER DATABASE {} RENAME TO {};", ident(&sb.name), ident(&name)))
+                .exec(
+                    "postgres",
+                    &format!(
+                        "ALTER DATABASE {} RENAME TO {};",
+                        ident(&sb.name),
+                        ident(&name)
+                    ),
+                )
                 .is_ok()
             {
                 claimed = true;
@@ -470,11 +567,18 @@ impl<'a> Ops<'a> {
         if !claimed {
             self.pg.exec(
                 "postgres",
-                &format!("CREATE DATABASE {} TEMPLATE {};", ident(&name), ident(&template_db(tpl, &hash))),
+                &format!(
+                    "CREATE DATABASE {} TEMPLATE {};",
+                    ident(&name),
+                    ident(&template_db(tpl, &hash))
+                ),
             )?;
         }
         let comment = literal(&format!("pgm:db:{tpl}:{hash}:{}", self.owner()));
-        self.pg.exec("postgres", &format!("COMMENT ON DATABASE {} IS {comment};", ident(&name)))?;
+        self.pg.exec(
+            "postgres",
+            &format!("COMMENT ON DATABASE {} IS {comment};", ident(&name)),
+        )?;
 
         if refill && tcfg.standby > 0 {
             self.fill_in_background(tpl);
@@ -486,11 +590,16 @@ impl<'a> Ops<'a> {
         let inv = self.inventory()?;
         for name in names {
             match inv.iter().find(|d| &d.name == name) {
-                Some(Db { kind: Kind::Database { .. }, .. }) => {
+                Some(Db {
+                    kind: Kind::Database { .. },
+                    ..
+                }) => {
                     self.drop_db(name)?;
                     eprintln!("dropped {name}");
                 }
-                Some(_) => bail!("{name} is a template/standby database; use `pgm template` commands"),
+                Some(_) => {
+                    bail!("{name} is a template/standby database; use `pgm template` commands")
+                }
                 None => bail!("{name} is not a pgm-managed database"),
             }
         }
@@ -523,14 +632,24 @@ impl<'a> Ops<'a> {
                     hash: hash.clone(),
                     want: tcfg.standby,
                     built: inv.iter().filter(cur).any(|d| d.kind == Kind::Template),
-                    standby: inv.iter().filter(cur).filter(|d| d.kind == Kind::Standby).count(),
+                    standby: inv
+                        .iter()
+                        .filter(cur)
+                        .filter(|d| d.kind == Kind::Standby)
+                        .count(),
                     other_versions: inv
                         .iter()
                         .filter(|d| d.template == *tpl && d.kind == Kind::Template && !cur(d))
                         .count(),
                     databases: inv
                         .iter()
-                        .filter(|d| d.template == *tpl && d.kind == (Kind::Database { owner: Some(me.clone()) }))
+                        .filter(|d| {
+                            d.template == *tpl
+                                && d.kind
+                                    == (Kind::Database {
+                                        owner: Some(me.clone()),
+                                    })
+                        })
                         .map(|d| d.name.clone())
                         .collect(),
                 },

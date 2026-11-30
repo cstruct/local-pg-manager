@@ -146,7 +146,10 @@ fn run(cli: Cli) -> Result<()> {
         }
         let mut config = Config::default();
         config.image = Some(config::DEFAULT_IMAGE.into());
-        let p = Project { dir: std::env::current_dir()?, config };
+        let p = Project {
+            dir: std::env::current_dir()?,
+            config,
+        };
         p.save()?;
         eprintln!("wrote {}", path.display());
         return Ok(());
@@ -155,7 +158,12 @@ fn run(cli: Cli) -> Result<()> {
     let mut project = Project::discover()?;
 
     // Commands that edit the config first, then act on the (possibly running) container.
-    if let Cmd::Template(TemplateCmd::Add { name, seeds, standby }) = &cli.cmd {
+    if let Cmd::Template(TemplateCmd::Add {
+        name,
+        seeds,
+        standby,
+    }) = &cli.cmd
+    {
         validate_name(name)?;
         if project.config.templates.contains_key(name) {
             bail!("template {name} already exists");
@@ -168,10 +176,21 @@ fn run(cli: Cli) -> Result<()> {
                 if !abs.is_file() {
                     bail!("seed file {} not found", abs.display());
                 }
-                Ok(abs.strip_prefix(&project.dir).map(PathBuf::from).unwrap_or(abs))
+                Ok(abs
+                    .strip_prefix(&project.dir)
+                    .map(PathBuf::from)
+                    .unwrap_or(abs))
             })
             .collect::<Result<Vec<_>>>()?;
-        project.config.templates.insert(name.clone(), TemplateConfig { seeds, standby: *standby, build: None, inputs: vec![] });
+        project.config.templates.insert(
+            name.clone(),
+            TemplateConfig {
+                seeds,
+                standby: *standby,
+                build: None,
+                inputs: vec![],
+            },
+        );
         project.save()?;
         eprintln!("added template {name} to {CONFIG_FILE}");
         let ops = Ops::new(&project);
@@ -217,7 +236,10 @@ fn run(cli: Cli) -> Result<()> {
 
     let ops = Ops::new(&project);
     match cli.cmd {
-        Cmd::Init | Cmd::Template(TemplateCmd::Add { .. } | TemplateCmd::Standby { .. } | TemplateCmd::Rm { .. }) => {
+        Cmd::Init
+        | Cmd::Template(
+            TemplateCmd::Add { .. } | TemplateCmd::Standby { .. } | TemplateCmd::Rm { .. },
+        ) => {
             unreachable!()
         }
         Cmd::Up { no_daemon } => {
@@ -233,7 +255,10 @@ fn run(cli: Cli) -> Result<()> {
             DaemonCmd::Start => {
                 ops.pg.require_running()?;
                 let pid = daemon::start_detached(&project)?;
-                eprintln!("daemon running (pid {pid}), log: {}", daemon::log_path(&project).display());
+                eprintln!(
+                    "daemon running (pid {pid}), log: {}",
+                    daemon::log_path(&project).display()
+                );
             }
             DaemonCmd::Stop => {
                 if daemon::stop(&project)? {
@@ -243,7 +268,10 @@ fn run(cli: Cli) -> Result<()> {
                 }
             }
             DaemonCmd::Status => match daemon::running_pid(&project) {
-                Some(pid) => println!("running (pid {pid}), log: {}", daemon::log_path(&project).display()),
+                Some(pid) => println!(
+                    "running (pid {pid}), log: {}",
+                    daemon::log_path(&project).display()
+                ),
                 None => {
                     println!("not running");
                     std::process::exit(1);
@@ -268,7 +296,13 @@ fn run(cli: Cli) -> Result<()> {
             ops.sync()?;
         }
         Cmd::Status { all_worktrees } => status(&ops, all_worktrees)?,
-        Cmd::Create { template, name, output, no_refill, replace } => {
+        Cmd::Create {
+            template,
+            name,
+            output,
+            no_refill,
+            replace,
+        } => {
             let req = daemon::Request::Create {
                 dir: project.dir.clone(),
                 template: template.clone(),
@@ -276,8 +310,16 @@ fn run(cli: Cli) -> Result<()> {
                 replace,
             };
             let name = match daemon::request(&project, &req)? {
-                Some(daemon::Response { ok: true, name: Some(name), .. }) => name,
-                Some(resp) => bail!("{}", resp.error.unwrap_or_else(|| "daemon returned no database".into())),
+                Some(daemon::Response {
+                    ok: true,
+                    name: Some(name),
+                    ..
+                }) => name,
+                Some(resp) => bail!(
+                    "{}",
+                    resp.error
+                        .unwrap_or_else(|| "daemon returned no database".into())
+                ),
                 None => {
                     ops.pg.require_running()?;
                     ops.create(&template, name, replace, !no_refill)?
@@ -288,7 +330,12 @@ fn run(cli: Cli) -> Result<()> {
                 Output::Name => println!("{name}"),
             }
         }
-        Cmd::Drop { names, all, template, all_worktrees } => {
+        Cmd::Drop {
+            names,
+            all,
+            template,
+            all_worktrees,
+        } => {
             ops.pg.require_running()?;
             let names = if all {
                 ops.databases(all_worktrees)?
@@ -338,7 +385,11 @@ fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Template(TemplateCmd::Rebuild { names }) => {
             ops.pg.require_running()?;
-            let names = if names.is_empty() { project.config.templates.keys().cloned().collect() } else { names };
+            let names = if names.is_empty() {
+                project.config.templates.keys().cloned().collect()
+            } else {
+                names
+            };
             ops.register()?;
             for t in &names {
                 ops.build_template(t, true)?;
@@ -360,7 +411,14 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
     let mut out = String::new();
     let c = &ops.project.config;
     let state = ops.pg.state()?;
-    writeln!(out, "container  {} ({:?}, {}, port {})", c.container, state, ops.project.image_source(), c.port)?;
+    writeln!(
+        out,
+        "container  {} ({:?}, {}, port {})",
+        c.container,
+        state,
+        ops.project.image_source(),
+        c.port
+    )?;
     writeln!(out, "worktree   {}", ops.owner())?;
     let daemon = match daemon::running_pid(ops.project) {
         Some(pid) => format!("running (pid {pid})"),
@@ -370,7 +428,10 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
     if state == ContainerState::Running {
         let summary = ops.summary()?;
         if summary.is_empty() {
-            writeln!(out, "\nno templates (add one with `pgm template add <name> <seed.sql>...`)")?;
+            writeln!(
+                out,
+                "\nno templates (add one with `pgm template add <name> <seed.sql>...`)"
+            )?;
         }
         for (tpl, s) in &summary {
             let state = match (&s.hash, s.built) {
@@ -379,9 +440,17 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
                 (Some(_), true) => "ready",
             };
             let hash = s.hash.as_deref().unwrap_or("-");
-            writeln!(out, "\n{tpl}  [{state}]  version {hash}  standby {}/{}", s.standby, s.want)?;
+            writeln!(
+                out,
+                "\n{tpl}  [{state}]  version {hash}  standby {}/{}",
+                s.standby, s.want
+            )?;
             if s.other_versions > 0 {
-                writeln!(out, "  ({} other version(s) in use by other worktrees)", s.other_versions)?;
+                writeln!(
+                    out,
+                    "  ({} other version(s) in use by other worktrees)",
+                    s.other_versions
+                )?;
             }
             if !all_worktrees {
                 for db in &s.databases {
@@ -396,7 +465,10 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
                     ops::Kind::Database { owner } => owner.unwrap_or("(unknown)".into()),
                     _ => continue,
                 };
-                by_owner.entry(owner).or_default().push(format!("{}  ({})", db.name, db.template));
+                by_owner
+                    .entry(owner)
+                    .or_default()
+                    .push(format!("{}  ({})", db.name, db.template));
             }
             for project in ops.projects()? {
                 by_owner.entry(project).or_default();

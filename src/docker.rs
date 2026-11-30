@@ -6,11 +6,11 @@
 
 use crate::config::{Config, ImageSource, Project};
 use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 pub enum Native {
@@ -40,7 +40,9 @@ pub enum ContainerState {
 }
 
 fn run(cmd: &mut Command) -> Result<String> {
-    let out = cmd.output().with_context(|| format!("failed to run {cmd:?} (is docker installed?)"))?;
+    let out = cmd
+        .output()
+        .with_context(|| format!("failed to run {cmd:?} (is docker installed?)"))?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -53,7 +55,11 @@ impl<'a> Pg<'a> {
     }
 
     pub fn with_conn(project: &'a Project, conn: Conn) -> Self {
-        Pg { cfg: &project.config, project, conn }
+        Pg {
+            cfg: &project.config,
+            project,
+            conn,
+        }
     }
 
     /// Run `sql` natively if possible. Statements are separated by `;\n` and run one at a
@@ -80,15 +86,21 @@ impl<'a> Pg<'a> {
                 Err(_) => Native::Failed(Instant::now()),
             };
         }
-        let Native::Connected(client) = &mut *guard else { return None };
+        let Native::Connected(client) = &mut *guard else {
+            return None;
+        };
         let mut rows = vec![];
         for stmt in sql.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
             match client.simple_query(stmt) {
-                Ok(msgs) => rows.extend(msgs.into_iter().filter_map(|m| match m {
-                    postgres::SimpleQueryMessage::Row(r) => {
-                        Some((0..r.len()).map(|i| r.get(i).unwrap_or("").to_owned()).collect())
+                Ok(msgs) => rows.extend(msgs.into_iter().filter_map(|m| {
+                    match m {
+                        postgres::SimpleQueryMessage::Row(r) => Some(
+                            (0..r.len())
+                                .map(|i| r.get(i).unwrap_or("").to_owned())
+                                .collect(),
+                        ),
+                        _ => None,
                     }
-                    _ => None,
                 })),
                 Err(e) => {
                     let msg = match e.as_db_error() {
@@ -104,7 +116,13 @@ impl<'a> Pg<'a> {
 
     pub fn state(&self) -> Result<ContainerState> {
         let out = Command::new("docker")
-            .args(["container", "inspect", "-f", "{{.State.Running}}", &self.cfg.container])
+            .args([
+                "container",
+                "inspect",
+                "-f",
+                "{{.State.Running}}",
+                &self.cfg.container,
+            ])
             .output()
             .context("failed to run docker (is it installed?)")?;
         if !out.status.success() {
@@ -124,7 +142,9 @@ impl<'a> Pg<'a> {
     fn resolve_image(&self) -> Result<String> {
         match self.project.image_source() {
             ImageSource::Image(image) => {
-                let inspect = || run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &image]));
+                let inspect = || {
+                    run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &image]))
+                };
                 if let Ok(id) = inspect() {
                     return Ok(id.trim().to_owned());
                 }
@@ -132,7 +152,10 @@ impl<'a> Pg<'a> {
                 run(Command::new("docker").args(["pull", "-q", &image]))?;
                 Ok(inspect()?.trim().to_owned())
             }
-            ImageSource::Dockerfile { dockerfile, context } => {
+            ImageSource::Dockerfile {
+                dockerfile,
+                context,
+            } => {
                 let tag = format!("{}:latest", self.cfg.container.to_lowercase());
                 eprintln!("building image {tag} from {}", dockerfile.display());
                 let mut cmd = Command::new("docker");
@@ -159,7 +182,11 @@ impl<'a> Pg<'a> {
                 if !status.success() {
                     bail!("docker build failed for {}", dockerfile.display());
                 }
-                Ok(run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &tag]))?.trim().to_owned())
+                Ok(
+                    run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &tag]))?
+                        .trim()
+                        .to_owned(),
+                )
             }
         }
     }
@@ -176,14 +203,21 @@ impl<'a> Pg<'a> {
             "{{range $k, $v := .Config.Volumes}}VOLUME {{$k}}\n{{end}}{{range .Config.Env}}{{.}}\n{{end}}",
             image_id,
         ]))?;
-        let pgdata = out.lines().find_map(|l| l.strip_prefix("PGDATA=")).unwrap_or("/var/lib/postgresql/data");
+        let pgdata = out
+            .lines()
+            .find_map(|l| l.strip_prefix("PGDATA="))
+            .unwrap_or("/var/lib/postgresql/data");
         let volume = out
             .lines()
             .filter_map(|l| l.strip_prefix("VOLUME "))
             .find(|v| pgdata == *v || pgdata.starts_with(&format!("{}/", v.trim_end_matches('/'))));
         Ok(match volume {
             Some(v) => v.to_owned(),
-            None => Path::new(pgdata).parent().unwrap_or(Path::new(pgdata)).to_string_lossy().into_owned(),
+            None => Path::new(pgdata)
+                .parent()
+                .unwrap_or(Path::new(pgdata))
+                .to_string_lossy()
+                .into_owned(),
         })
     }
 
@@ -192,32 +226,52 @@ impl<'a> Pg<'a> {
     fn run_config_label(&self) -> String {
         let c = self.cfg;
         let mut h = Sha256::new();
-        for part in [c.port.to_string(), c.user.clone(), c.password.clone(), c.volume.clone()]
-            .into_iter()
-            .chain(c.command.iter().cloned())
-            .chain(c.env.iter().map(|(k, v)| format!("{k}={v}")))
+        for part in [
+            c.port.to_string(),
+            c.user.clone(),
+            c.password.clone(),
+            c.volume.clone(),
+        ]
+        .into_iter()
+        .chain(c.command.iter().cloned())
+        .chain(c.env.iter().map(|(k, v)| format!("{k}={v}")))
         {
             h.update(part.as_bytes());
             h.update([0]);
         }
-        h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
+        h.finalize()
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect()
     }
 
     fn create_container(&self, image_id: &str) -> Result<()> {
         let c = self.cfg;
-        eprintln!("creating container {} ({}) on port {}", c.container, self.project.image_source(), c.port);
+        eprintln!(
+            "creating container {} ({}) on port {}",
+            c.container,
+            self.project.image_source(),
+            c.port
+        );
         let mut cmd = Command::new("docker");
         cmd.args(["run", "-d", "--name", &c.container])
             .args(["-p", &format!("{}:5432", c.port)])
             .args(["-e", &format!("POSTGRES_USER={}", c.user)])
             .args(["-e", &format!("POSTGRES_PASSWORD={}", c.password)])
             .args(["--label", "pgm=1"])
-            .args(["--label", &format!("pgm.config={}", self.run_config_label())]);
+            .args([
+                "--label",
+                &format!("pgm.config={}", self.run_config_label()),
+            ]);
         for (k, v) in &c.env {
             cmd.args(["-e", &format!("{k}={v}")]);
         }
         if !c.volume.is_empty() {
-            cmd.args(["-v", &format!("{}:{}", c.volume, self.data_mount(image_id)?)]);
+            cmd.args([
+                "-v",
+                &format!("{}:{}", c.volume, self.data_mount(image_id)?),
+            ]);
         }
         cmd.arg(image_id).args(&c.command);
         run(&mut cmd)?;
@@ -238,7 +292,10 @@ impl<'a> Pg<'a> {
                 "{{.Image}} {{index .Config.Labels \"pgm.config\"}}",
                 &c.container,
             ]))?;
-            let (image, label) = current.trim().split_once(' ').unwrap_or((current.trim(), ""));
+            let (image, label) = current
+                .trim()
+                .split_once(' ')
+                .unwrap_or((current.trim(), ""));
             let reason = if image != image_id {
                 Some("image changed")
             } else if label != self.run_config_label() {
@@ -247,7 +304,10 @@ impl<'a> Pg<'a> {
                 None
             };
             if let Some(reason) = reason {
-                eprintln!("{reason}; recreating container {} (data volume is kept)", c.container);
+                eprintln!(
+                    "{reason}; recreating container {} (data volume is kept)",
+                    c.container
+                );
                 run(Command::new("docker").args(["rm", "-f", &c.container]))?;
                 self.create_container(&image_id)?;
                 return self.wait_ready();
@@ -270,7 +330,16 @@ impl<'a> Pg<'a> {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             let ok = Command::new("docker")
-                .args(["exec", &self.cfg.container, "pg_isready", "-q", "-h", "127.0.0.1", "-U", &self.cfg.user])
+                .args([
+                    "exec",
+                    &self.cfg.container,
+                    "pg_isready",
+                    "-q",
+                    "-h",
+                    "127.0.0.1",
+                    "-U",
+                    &self.cfg.user,
+                ])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -283,9 +352,19 @@ impl<'a> Pg<'a> {
                 let logs = Command::new("docker")
                     .args(["logs", "--tail", "20", &self.cfg.container])
                     .output()
-                    .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                    .map(|o| {
+                        format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&o.stdout),
+                            String::from_utf8_lossy(&o.stderr)
+                        )
+                    })
                     .unwrap_or_default();
-                bail!("postgres in container {} did not become ready:\n{}", self.cfg.container, logs.trim());
+                bail!(
+                    "postgres in container {} did not become ready:\n{}",
+                    self.cfg.container,
+                    logs.trim()
+                );
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -293,7 +372,10 @@ impl<'a> Pg<'a> {
 
     pub fn require_running(&self) -> Result<()> {
         if self.state()? != ContainerState::Running {
-            bail!("container {} is not running (run `pgm up`)", self.cfg.container);
+            bail!(
+                "container {} is not running (run `pgm up`)",
+                self.cfg.container
+            );
         }
         Ok(())
     }
@@ -317,8 +399,17 @@ impl<'a> Pg<'a> {
 
     fn psql_cmd(&self, db: &str) -> Command {
         let mut cmd = Command::new("docker");
-        cmd.args(["exec", "-i", &self.cfg.container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1"])
-            .args(["-U", &self.cfg.user, "-d", db]);
+        cmd.args([
+            "exec",
+            "-i",
+            &self.cfg.container,
+            "psql",
+            "-X",
+            "-q",
+            "-v",
+            "ON_ERROR_STOP=1",
+        ])
+        .args(["-U", &self.cfg.user, "-d", db]);
         cmd
     }
 
@@ -356,7 +447,8 @@ impl<'a> Pg<'a> {
 
     /// Stream a SQL file into psql.
     pub fn run_file(&self, db: &str, path: &Path) -> Result<()> {
-        let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let out = self
             .psql_cmd(db)
             .args(["-f", "-"])
@@ -366,13 +458,20 @@ impl<'a> Pg<'a> {
             .output()
             .context("failed to run docker exec psql")?;
         if !out.status.success() {
-            bail!("{}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
+            bail!(
+                "{}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
         }
         Ok(())
     }
 
     pub fn url(&self, db: &str) -> String {
         let c = self.cfg;
-        format!("postgres://{}:{}@localhost:{}/{}?sslmode=disable", c.user, c.password, c.port, db)
+        format!(
+            "postgres://{}:{}@localhost:{}/{}?sslmode=disable",
+            c.user, c.password, c.port, db
+        )
     }
 }
