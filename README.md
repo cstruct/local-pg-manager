@@ -35,7 +35,7 @@ pgm drop my_feature                                  # or: pgm drop --all [--tem
 | `pgm daemon start\|stop\|status\|run` | Manage the background daemon (`run` = foreground) |
 | `pgm sync` | Build the template versions for the current seed files, top up standby pools, then `gc` |
 | `pgm status [-A]` | Show the container, templates, standby counts and this worktree's databases (`-A`: every worktree's) |
-| `pgm create <template> [name] [-o url\|name] [--no-refill]` | Create a database and print its URL |
+| `pgm create <template> [name] [-o url\|name] [--no-refill] [--replace]` | Create a database and print its URL. `--replace` first drops an existing pgm-created database of that name |
 | `pgm drop <name>... \| --all [--template t] [-A]` | Drop databases created by `pgm create`. `--all` only covers this worktree unless you pass `-A` |
 | `pgm gc [--orphans]` | Drop template versions and standbys no worktree uses. `--orphans` also drops databases of deleted worktrees |
 | `pgm url <name>` / `pgm psql [name]` | Print the connection URL / open psql in the container |
@@ -57,11 +57,38 @@ port = 54329
 user = "postgres"
 password = "postgres"
 volume = "pgm-data"     # named volume; "" for none
+command = ["postgres", "-c", "fsync=off"]   # optional; replaces the image's command
+
+[env]                   # optional; extra container environment
+POSTGRES_HOST_AUTH_METHOD = "trust"
 
 [templates.app]
 seeds = ["db/schema.sql", "db/seed.sql"]
 standby = 3
 ```
+
+Changing `command`, `env`, `port`, `user`, `password` or `volume` recreates the container on the
+next `pgm up`. The data volume is kept, unless you changed `volume`, which switches to the new one.
+
+### Building templates with a command
+
+Instead of, or after, `seeds`, a template can run a shell command to build its database, for
+example to apply migrations with your own tooling:
+
+```toml
+[templates.app]
+build = "dbmate --no-dump-schema up"
+inputs = ["db/migrations/*.sql"]
+standby = 10
+```
+
+- `build` runs with `sh -c` from the directory holding `pgm.toml`, after the seeds. `DATABASE_URL`
+  points at the database being built, and `PGM_DATABASE` holds its name. If it fails, the last
+  40 lines of its output are shown.
+- `inputs` are globs, relative to `pgm.toml`, for the files the build reads. pgm can't see inside
+  the command, so list everything that should trigger a rebuild. Each pattern must match at least
+  one file.
+- The template version hash covers the seeds, the `inputs` files and the `build` string.
 
 ### Custom image from a Dockerfile
 
@@ -127,11 +154,12 @@ rebuilding `pgm`, restart the daemon with `pgm daemon stop && pgm daemon start`.
 
 ## How it works
 
-- **Templates.** Each seed set is applied to a scratch database (`pgm_build_*`). Only once every
-  file succeeds is it renamed to `pgm_tpl_<name>_<hash>` and marked
+- **Templates.** Each seed set (and `build` command) is applied to a scratch database (`pgm_build_*`). Only once every
+  step succeeds is it renamed to `pgm_tpl_<name>_<hash>` and marked
   `IS_TEMPLATE true, ALLOW_CONNECTIONS false`, so it can't be modified. A failed seed leaves no
   partial database behind.
-- **Seed changes.** The hash covers the seed files' paths and contents. When you edit a seed,
+- **Seed changes.** The hash covers the seed files' paths and contents, the `inputs` files and
+  the `build` command. When you edit any of them,
   the next `create` or `sync` builds the new version, and gc drops the old one once no worktree uses it.
 - **Standby pool.** Standbys are `CREATE DATABASE pgm_sb_<tpl>_<rand> TEMPLATE pgm_tpl_<tpl>_<hash>`.
   `pgm create` claims one with an atomic `ALTER DATABASE … RENAME`, so concurrent creates never get
