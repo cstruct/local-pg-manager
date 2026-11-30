@@ -7,8 +7,11 @@ instantly. You can keep **N databases pre-created on standby**, so `pgm create` 
 ## Install
 
 ```sh
-cargo install --path .
+cargo install --path .   # or: mise run install
 ```
+
+Or download a binary for Linux (x86_64, aarch64; glibc 2.35+) or macOS (Apple silicon) from the
+GitHub releases.
 
 Requires Docker. `pgm` runs `psql` inside the container, so you don't need Postgres installed on the host.
 
@@ -176,3 +179,30 @@ rebuilding `pgm`, restart the daemon with `pgm daemon stop && pgm daemon start`.
 Without the daemon, pools are topped up by `up`, `sync`, `fill`, and a background
 `pgm fill` after every `create`.
 The lock and log in `$TMPDIR` are per container, so every worktree shares them.
+
+## Development
+
+Tools are pinned in `mise.toml`; `mise install` sets them up.
+
+```sh
+mise run lint   # rustfmt, clippy, actionlint
+mise run test   # unit tests
+mise run e2e    # builds the release binary and drives it against a throwaway container in Docker
+```
+
+CI (`.github/workflows/ci.yml`) runs all three on pull requests and pushes to `main`.
+
+### Releasing
+
+1. Add the release's notes under `## [Unreleased]` in `CHANGELOG.md`.
+2. `mise run release:bump 0.2.0` sets the version in `Cargo.toml` and `Cargo.lock` and moves the
+   notes under the new version. On `main` it commits on a `release/v0.2.0` branch and opens a pull
+   request; on any other branch it commits there.
+3. Once that is merged, `mise run release:tag` on `main` tags `v0.2.0` and pushes the tag.
+4. The tag starts `.github/workflows/release.yml`. It checks that the tag matches `Cargo.toml`, runs
+   CI, builds the binaries, and publishes a GitHub release with the archives, `SHA256SUMS` and the
+   changelog section as notes. Versions with a suffix, such as `0.2.0-rc.1`, are marked as prereleases.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

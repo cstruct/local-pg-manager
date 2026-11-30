@@ -1,0 +1,88 @@
+[tools]
+# The Rust toolchain, installed through rustup.
+rust = { version = "1.100.0", components = "rustfmt,clippy" }
+# Lints the GitHub Actions workflows.
+"github:rhysd/actionlint" = "1.7.7"
+
+[tasks.build]
+description = "Build pgm"
+run = "cargo build"
+
+[tasks.lint]
+description = "Check formatting, lints and the CI workflows"
+run = [
+    "cargo fmt --all --check",
+    "cargo clippy --locked --all-targets -- -D warnings",
+    "actionlint",
+]
+
+[tasks.test]
+description = "Run the unit tests"
+run = "cargo test --locked"
+
+[tasks.e2e]
+description = "Run the end-to-end smoke test against a throwaway Postgres container in Docker"
+run = ["cargo build --locked --release", "tests/e2e.sh target/release/pgm"]
+
+[tasks.install]
+description = "Install pgm into ~/.cargo/bin, then restart running daemons yourself with `pgm daemon stop && pgm daemon start`"
+run = "cargo install --locked --path ."
+
+[tasks."release:bump"]
+description = "Set the release version and commit it on the current branch, or from main on a release branch with a pull request of its own"
+usage = 'arg "<version>" help="The new version, such as 0.2.0 or 0.2.0-rc.1"'
+run = """
+set -eu
+version=${usage_version?}
+echo "$version" | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.]+)?$' || { echo "Not a version: $version" >&2; exit 1; }
+# The release commit should hold only the bump.
+test -z "$(git status --porcelain)" || { echo "The working tree has uncommitted changes" >&2; git status --short >&2; exit 1; }
+# A release needs notes: something under the changelog's Unreleased heading.
+awk '/^## \\[Unreleased\\]/ { notes = 1; next } /^## \\[/ { notes = 0 } notes && /^- / { found = 1 } END { exit !found }' CHANGELOG.md ||
+  { echo "CHANGELOG.md has nothing under Unreleased; add this release's notes first" >&2; exit 1; }
+if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+  echo "v$version is already tagged" >&2
+  exit 1
+fi
+current=$(git branch --show-current)
+test -n "$current" || { echo "Not on a branch" >&2; exit 1; }
+# main takes changes only through pull requests, so on main the bump goes on a
+# branch and pull request of its own. On any other branch it is committed
+# there, to be merged with the rest of that branch's pull request.
+if test "$current" = main; then
+  git pull -q --ff-only
+  branch=release/v$version
+  git switch -q -c "$branch"
+fi
+test "$(grep -c '^version = ' Cargo.toml)" = 1
+perl -pi -e "s/^version = \\"[^\\"]*\\"/version = \\"$version\\"/" Cargo.toml
+cargo update -q --workspace
+# The Unreleased notes become this release's, under a new, empty Unreleased heading.
+date=$(date -u +%Y-%m-%d)
+perl -pi -e 's/^## \\[Unreleased\\]$/## [Unreleased]\\n\\n## ['"$version"'] - '"$date"'/' CHANGELOG.md
+git commit -q -am "Release $version"
+if test "$current" = main; then
+  git push -q -u origin "$branch"
+  gh pr create --base main --head "$branch" --title "Release $version" \\
+    --body "Sets the version to $version. Once this is merged, run mise run release:tag on main to tag it, which starts the release."
+  git switch -q main
+fi
+"""
+
+[tasks."release:tag"]
+description = "Tag main's merged release commit with its version and push the tag, which starts the release"
+run = """
+set -eu
+test -z "$(git status --porcelain)" || { echo "The working tree has uncommitted changes" >&2; git status --short >&2; exit 1; }
+test "$(git branch --show-current)" = main || { echo "Not on main" >&2; exit 1; }
+git pull -q --ff-only
+version=$(perl -ne 'print $1 if /^version = "(.*)"$/' Cargo.toml)
+# Until the release pull request is merged, main still has the last release's
+# version, which is already tagged.
+if git ls-remote -q --exit-code --tags origin "refs/tags/v$version" >/dev/null; then
+  echo "v$version is already tagged; merge the release pull request first" >&2
+  exit 1
+fi
+git tag -a "v$version" -m "pgm $version"
+git push origin "v$version"
+"""

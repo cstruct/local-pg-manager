@@ -1,0 +1,15 @@
+# Changelog
+
+What each pgm release added, changed, removed or fixed. Release archives are on GitHub releases.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Added
+
+- Template databases built from SQL seed files and/or a `build` command, versioned by a hash of
+  their seeds, `inputs` files and command, with a pool of pre-created standby databases per template.
+- `pgm create` claims a standby with an atomic rename; `--replace` drops an existing database of the same name first.
+- One container serves every git worktree of a repo; `gc` drops template versions no worktree needs.
+- The Postgres image can be built from a Dockerfile, and the container's `command` and `env` set in `pgm.toml`.
+- A background daemon that serves `create` in about 10ms, keeps pools full and builds new template versions ahead of time.

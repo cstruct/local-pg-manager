@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  # Linux only: the end-to-end test needs Docker.
+  check:
+    name: Lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Rust and actionlint, as pinned in mise.toml.
+      - name: Install tools
+        uses: jdx/mise-action@236a21c3b91f5db6d4e174b348674a0f0caac06d # v5.2.9
+
+      # Saved at the end of the job, and not by release tag runs, see below.
+      - name: Restore Cargo dependencies and build artifacts
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'Cargo.lock', 'Cargo.toml') }}
+          restore-keys: |
+            ci-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Lint
+        run: mise run lint
+
+      - name: Unit tests
+        run: mise run test
+
+      # Builds the release binary and drives it against Postgres in Docker.
+      - name: End-to-end test
+        run: mise run e2e
+
+      # Not on tags: a cache saved by a tag run is scoped to the tag, so no
+      # pull request could restore it, and it would evict the ones they use.
+      - name: Save Cargo dependencies and build artifacts
+        if: github.ref_type != 'tag' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
