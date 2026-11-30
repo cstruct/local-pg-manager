@@ -121,7 +121,9 @@ fn run(cli: Cli) -> Result<()> {
         if path.exists() {
             bail!("{} already exists", path.display());
         }
-        let p = Project { dir: std::env::current_dir()?, config: Config::default() };
+        let mut config = Config::default();
+        config.image = Some(config::DEFAULT_IMAGE.into());
+        let p = Project { dir: std::env::current_dir()?, config };
         p.save()?;
         eprintln!("wrote {}", path.display());
         return Ok(());
@@ -294,7 +296,7 @@ fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
     let mut out = String::new();
     let c = &ops.project.config;
     let state = ops.pg.state()?;
-    writeln!(out, "container  {} ({:?}, {}, port {})", c.container, state, c.image, c.port)?;
+    writeln!(out, "container  {} ({:?}, {}, port {})", c.container, state, ops.project.image_source(), c.port)?;
     writeln!(out, "worktree   {}", ops.owner())?;
     if state == ContainerState::Running {
         let summary = ops.summary()?;

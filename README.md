@@ -30,7 +30,7 @@ pgm drop my_feature                                  # or: pgm drop --all [--tem
 | Command | |
 |---|---|
 | `pgm init` | Write a default `pgm.toml` |
-| `pgm up` | Start the container (creating it if needed), then `sync` |
+| `pgm up` | Pull or build the image, start the container (recreating it if the image changed), then `sync` |
 | `pgm down [--purge]` | Stop the container. `--purge` also removes the container and its data volume |
 | `pgm sync` | Build the template versions for the current seed files, top up standby pools, then `gc` |
 | `pgm status [-A]` | Show the container, templates, standby counts and this worktree's databases (`-A`: every worktree's) |
@@ -51,7 +51,7 @@ pgm drop my_feature                                  # or: pgm drop --all [--tem
 
 ```toml
 container = "pgm-postgres"
-image = "postgres:17"
+image = "postgres:17"   # or: dockerfile = "docker/Dockerfile"
 port = 54329
 user = "postgres"
 password = "postgres"
@@ -61,6 +61,31 @@ volume = "pgm-data"     # named volume; "" for none
 seeds = ["db/schema.sql", "db/seed.sql"]
 standby = 3
 ```
+
+### Custom image from a Dockerfile
+
+Use `dockerfile` instead of `image` to build your own image, for example to add extensions:
+
+```toml
+dockerfile = "docker/postgres.Dockerfile"
+context = "docker"        # optional; defaults to the Dockerfile's directory
+```
+
+```dockerfile
+FROM postgres:17
+RUN apt-get update && apt-get install -y postgresql-17-pgvector && rm -rf /var/lib/apt/lists/*
+```
+
+- The image must be based on the official `postgres` image. `pgm` relies on its `POSTGRES_USER` and
+  `POSTGRES_PASSWORD` environment variables and its data `VOLUME`.
+- `pgm up` builds it as `<container>:latest`. Docker's layer cache makes this fast when nothing changed.
+- If the resulting image differs from the one the container runs, `pgm up` recreates the container.
+  The data volume, and with it every template and database, is kept. This also applies when you
+  change `image`.
+- Changing the Postgres **major** version needs a fresh data directory (`pgm down --purge`), because
+  Postgres can't start on another major's data. `pgm up` prints the container log if startup fails.
+- If worktrees configure different images for the same container, each `pgm up` switches the
+  container to its own image.
 
 ## Worktrees
 

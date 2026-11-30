@@ -113,7 +113,7 @@ pub struct Ops<'a> {
 
 impl<'a> Ops<'a> {
     pub fn new(project: &'a Project) -> Self {
-        Ops { project, pg: Pg::new(&project.config) }
+        Ops { project, pg: Pg::new(project) }
     }
 
     pub fn owner(&self) -> String {

@@ -1,6 +1,6 @@
 //! Thin wrapper around the `docker` CLI and `psql` running inside the container.
 
-use crate::config::Config;
+use crate::config::{Config, ImageSource, Project};
 use anyhow::{Context, Result, bail};
 use std::io::Write;
 use std::path::Path;
@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 pub struct Pg<'a> {
     pub cfg: &'a Config,
+    project: &'a Project,
 }
 
 #[derive(Debug, PartialEq)]
@@ -27,18 +28,18 @@ fn run(cmd: &mut Command) -> Result<String> {
 }
 
 impl<'a> Pg<'a> {
-    pub fn new(cfg: &'a Config) -> Self {
-        Pg { cfg }
+    pub fn new(project: &'a Project) -> Self {
+        Pg { cfg: &project.config, project }
     }
 
     pub fn state(&self) -> Result<ContainerState> {
         let out = Command::new("docker")
-            .args(["inspect", "-f", "{{.State.Running}}", &self.cfg.container])
+            .args(["container", "inspect", "-f", "{{.State.Running}}", &self.cfg.container])
             .output()
             .context("failed to run docker (is it installed?)")?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr);
-            if err.contains("No such object") || err.contains("no such object") {
+            if err.to_lowercase().contains("no such") {
                 return Ok(ContainerState::Missing);
             }
             bail!("docker inspect failed: {}", err.trim());
@@ -49,30 +50,106 @@ impl<'a> Pg<'a> {
         })
     }
 
+    /// Resolve the configured image to a local image ID, pulling or building it as needed.
+    fn resolve_image(&self) -> Result<String> {
+        match self.project.image_source() {
+            ImageSource::Image(image) => {
+                let inspect = || run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &image]));
+                if let Ok(id) = inspect() {
+                    return Ok(id.trim().to_owned());
+                }
+                eprintln!("pulling {image}");
+                run(Command::new("docker").args(["pull", "-q", &image]))?;
+                Ok(inspect()?.trim().to_owned())
+            }
+            ImageSource::Dockerfile { dockerfile, context } => {
+                let tag = format!("{}:latest", self.cfg.container.to_lowercase());
+                eprintln!("building image {tag} from {}", dockerfile.display());
+                let mut cmd = Command::new("docker");
+                cmd.args(["build", "-t", &tag]);
+                // BuildKit attestations embed a timestamp, giving every build a new image ID
+                // even when fully cached, which would recreate the container on every `up`.
+                let buildx = Command::new("docker")
+                    .args(["buildx", "version"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if buildx {
+                    cmd.args(["--provenance=false", "--sbom=false"]);
+                }
+                // Progress goes to our stderr; stdout stays clean for scripting.
+                let status = cmd
+                    .arg("-f")
+                    .arg(&dockerfile)
+                    .arg(&context)
+                    .stdout(std::io::stderr())
+                    .status()
+                    .context("failed to run docker build")?;
+                if !status.success() {
+                    bail!("docker build failed for {}", dockerfile.display());
+                }
+                Ok(run(Command::new("docker").args(["image", "inspect", "-f", "{{.Id}}", &tag]))?.trim().to_owned())
+            }
+        }
+    }
+
+    /// Where the image keeps its data: its declared postgres VOLUME. postgres:18+ declares
+    /// /var/lib/postgresql, older versions /var/lib/postgresql/data.
+    fn data_mount(&self, image_id: &str) -> Result<String> {
+        let vols = run(Command::new("docker").args([
+            "image",
+            "inspect",
+            "-f",
+            "{{range $k, $v := .Config.Volumes}}{{$k}}\n{{end}}",
+            image_id,
+        ]))?;
+        Ok(vols
+            .lines()
+            .find(|v| v.starts_with("/var/lib/postgresql"))
+            .unwrap_or("/var/lib/postgresql/data")
+            .to_owned())
+    }
+
+    fn create_container(&self, image_id: &str) -> Result<()> {
+        let c = self.cfg;
+        eprintln!("creating container {} ({}) on port {}", c.container, self.project.image_source(), c.port);
+        let mut cmd = Command::new("docker");
+        cmd.args(["run", "-d", "--name", &c.container])
+            .args(["-p", &format!("{}:5432", c.port)])
+            .args(["-e", &format!("POSTGRES_USER={}", c.user)])
+            .args(["-e", &format!("POSTGRES_PASSWORD={}", c.password)])
+            .args(["--label", "pgm=1"]);
+        if !c.volume.is_empty() {
+            cmd.args(["-v", &format!("{}:{}", c.volume, self.data_mount(image_id)?)]);
+        }
+        cmd.arg(image_id);
+        run(&mut cmd)?;
+        Ok(())
+    }
+
+    /// Start the container, (re)creating it if it's missing or runs a different image than
+    /// configured. The data volume survives recreation.
     pub fn ensure_running(&self) -> Result<()> {
         let c = self.cfg;
-        match self.state()? {
+        let image_id = self.resolve_image()?;
+        let state = self.state()?;
+        if state != ContainerState::Missing {
+            let current = run(Command::new("docker").args(["container", "inspect", "-f", "{{.Image}}", &c.container]))?;
+            if current.trim() != image_id {
+                eprintln!("image changed; recreating container {} (data volume is kept)", c.container);
+                run(Command::new("docker").args(["rm", "-f", &c.container]))?;
+                self.create_container(&image_id)?;
+                return self.wait_ready();
+            }
+        }
+        match state {
             ContainerState::Running => {}
             ContainerState::Stopped => {
                 eprintln!("starting container {}", c.container);
                 run(Command::new("docker").args(["start", &c.container]))?;
             }
-            ContainerState::Missing => {
-                eprintln!("creating container {} ({}) on port {}", c.container, c.image, c.port);
-                let mut cmd = Command::new("docker");
-                cmd.args(["run", "-d", "--name", &c.container])
-                    .args(["-p", &format!("{}:5432", c.port)])
-                    .args(["-e", &format!("POSTGRES_USER={}", c.user)])
-                    .args(["-e", &format!("POSTGRES_PASSWORD={}", c.password)])
-                    .args(["--label", "pgm=1"]);
-                if !c.volume.is_empty() {
-                    // postgres:18+ moved PGDATA under /var/lib/postgresql/<major>; mounting the
-                    // parent works for both layouts.
-                    cmd.args(["-v", &format!("{}:{}", c.volume, data_mount(&c.image))]);
-                }
-                cmd.arg(&c.image);
-                run(&mut cmd)?;
-            }
+            ContainerState::Missing => self.create_container(&image_id)?,
         }
         self.wait_ready()
     }
@@ -92,8 +169,13 @@ impl<'a> Pg<'a> {
             if ok {
                 return Ok(());
             }
-            if Instant::now() > deadline {
-                bail!("postgres in container {} did not become ready within 60s", self.cfg.container);
+            if Instant::now() > deadline || self.state()? != ContainerState::Running {
+                let logs = Command::new("docker")
+                    .args(["logs", "--tail", "20", &self.cfg.container])
+                    .output()
+                    .map(|o| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)))
+                    .unwrap_or_default();
+                bail!("postgres in container {} did not become ready:\n{}", self.cfg.container, logs.trim());
             }
             std::thread::sleep(Duration::from_millis(250));
         }
@@ -177,16 +259,5 @@ impl<'a> Pg<'a> {
     pub fn url(&self, db: &str) -> String {
         let c = self.cfg;
         format!("postgres://{}:{}@localhost:{}/{}", c.user, c.password, c.port, db)
-    }
-}
-
-fn data_mount(image: &str) -> &'static str {
-    let major = image
-        .rsplit_once(':')
-        .and_then(|(_, tag)| tag.split(|c: char| !c.is_ascii_digit()).next())
-        .and_then(|m| m.parse::<u32>().ok());
-    match major {
-        Some(m) if m < 18 => "/var/lib/postgresql/data",
-        _ => "/var/lib/postgresql",
     }
 }

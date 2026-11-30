@@ -12,9 +12,15 @@ pub struct Config {
     /// Name of the Docker container running Postgres.
     #[serde(default = "default_container")]
     pub container: String,
-    /// Docker image to run.
-    #[serde(default = "default_image")]
-    pub image: String,
+    /// Docker image to run (default: postgres:17). Mutually exclusive with `dockerfile`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Dockerfile to build the image from, relative to pgm.toml. Mutually exclusive with `image`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dockerfile: Option<PathBuf>,
+    /// Build context for `dockerfile`, relative to pgm.toml (default: the Dockerfile's directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<PathBuf>,
     /// Host port that Postgres is published on.
     #[serde(default = "default_port")]
     pub port: u16,
@@ -42,9 +48,7 @@ pub struct TemplateConfig {
 fn default_container() -> String {
     "pgm-postgres".into()
 }
-fn default_image() -> String {
-    "postgres:17".into()
-}
+pub const DEFAULT_IMAGE: &str = "postgres:17";
 fn default_port() -> u16 {
     54329
 }
@@ -61,6 +65,21 @@ fn default_volume() -> String {
 impl Default for Config {
     fn default() -> Self {
         toml::from_str("").expect("empty config is valid")
+    }
+}
+
+/// Where the container's image comes from.
+pub enum ImageSource {
+    Image(String),
+    Dockerfile { dockerfile: PathBuf, context: PathBuf },
+}
+
+impl std::fmt::Display for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            ImageSource::Image(i) => f.write_str(i),
+            ImageSource::Dockerfile { dockerfile, .. } => write!(f, "{}", dockerfile.display()),
+        }
     }
 }
 
@@ -90,6 +109,12 @@ impl Project {
         for name in config.templates.keys() {
             validate_name(name)?;
         }
+        if config.image.is_some() && config.dockerfile.is_some() {
+            bail!("{}: set either `image` or `dockerfile`, not both", path.display());
+        }
+        if config.context.is_some() && config.dockerfile.is_none() {
+            bail!("{}: `context` requires `dockerfile`", path.display());
+        }
         Ok(Project { dir: dir.to_path_buf(), config })
     }
 
@@ -97,6 +122,21 @@ impl Project {
         let path = self.dir.join(CONFIG_FILE);
         std::fs::write(&path, toml::to_string_pretty(&self.config)?)
             .with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn image_source(&self) -> ImageSource {
+        let c = &self.config;
+        match &c.dockerfile {
+            Some(df) => {
+                let dockerfile = self.dir.join(df);
+                let context = match &c.context {
+                    Some(ctx) => self.dir.join(ctx),
+                    None => dockerfile.parent().map(Path::to_path_buf).unwrap_or_else(|| self.dir.clone()),
+                };
+                ImageSource::Dockerfile { dockerfile, context }
+            }
+            None => ImageSource::Image(c.image.clone().unwrap_or_else(|| DEFAULT_IMAGE.into())),
+        }
     }
 
     pub fn template(&self, name: &str) -> Result<&TemplateConfig> {
