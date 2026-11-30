@@ -1,0 +1,142 @@
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_FILE: &str = "pgm.toml";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Name of the Docker container running Postgres.
+    #[serde(default = "default_container")]
+    pub container: String,
+    /// Docker image to run.
+    #[serde(default = "default_image")]
+    pub image: String,
+    /// Host port that Postgres is published on.
+    #[serde(default = "default_port")]
+    pub port: u16,
+    #[serde(default = "default_user")]
+    pub user: String,
+    #[serde(default = "default_password")]
+    pub password: String,
+    /// Named Docker volume for the data directory. Empty = no volume (data lost on `down --purge`).
+    #[serde(default = "default_volume")]
+    pub volume: String,
+    #[serde(default)]
+    pub templates: BTreeMap<String, TemplateConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateConfig {
+    /// SQL files applied in order, relative to the directory holding pgm.toml.
+    pub seeds: Vec<PathBuf>,
+    /// Number of databases to keep pre-created on standby.
+    #[serde(default)]
+    pub standby: u32,
+}
+
+fn default_container() -> String {
+    "pgm-postgres".into()
+}
+fn default_image() -> String {
+    "postgres:17".into()
+}
+fn default_port() -> u16 {
+    54329
+}
+fn default_user() -> String {
+    "postgres".into()
+}
+fn default_password() -> String {
+    "postgres".into()
+}
+fn default_volume() -> String {
+    "pgm-data".into()
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        toml::from_str("").expect("empty config is valid")
+    }
+}
+
+/// A loaded config together with the directory it lives in.
+pub struct Project {
+    pub dir: PathBuf,
+    pub config: Config,
+}
+
+impl Project {
+    /// Find pgm.toml in the current directory or any ancestor.
+    pub fn discover() -> Result<Project> {
+        let cwd = std::env::current_dir()?;
+        for dir in cwd.ancestors() {
+            let path = dir.join(CONFIG_FILE);
+            if path.is_file() {
+                return Project::load(dir);
+            }
+        }
+        bail!("no {CONFIG_FILE} found in {} or any parent directory (run `pgm init`)", cwd.display())
+    }
+
+    pub fn load(dir: &Path) -> Result<Project> {
+        let path = dir.join(CONFIG_FILE);
+        let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let config: Config = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        for name in config.templates.keys() {
+            validate_name(name)?;
+        }
+        Ok(Project { dir: dir.to_path_buf(), config })
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = self.dir.join(CONFIG_FILE);
+        std::fs::write(&path, toml::to_string_pretty(&self.config)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub fn template(&self, name: &str) -> Result<&TemplateConfig> {
+        self.config
+            .templates
+            .get(name)
+            .with_context(|| format!("unknown template `{name}` (see `pgm template list`)"))
+    }
+
+    pub fn seed_paths(&self, t: &TemplateConfig) -> Vec<PathBuf> {
+        t.seeds.iter().map(|p| self.dir.join(p)).collect()
+    }
+
+    /// Hash of the seed files' paths and contents; used to detect stale templates.
+    pub fn seed_hash(&self, t: &TemplateConfig) -> Result<String> {
+        let mut h = Sha256::new();
+        for (rel, abs) in t.seeds.iter().zip(self.seed_paths(t)) {
+            let data = std::fs::read(&abs).with_context(|| format!("reading seed file {}", abs.display()))?;
+            h.update(rel.to_string_lossy().as_bytes());
+            h.update([0]);
+            h.update((data.len() as u64).to_le_bytes());
+            h.update(&data);
+        }
+        Ok(h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Lock file used to serialize pool refills for this container.
+    pub fn lock_path(&self) -> PathBuf {
+        std::env::temp_dir().join(format!("pgm-{}.lock", self.config.container))
+    }
+}
+
+/// Names end up inside Postgres identifiers, so keep them simple and short.
+pub fn validate_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 40
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+    if !ok {
+        bail!("invalid name `{name}`: use 1-40 chars of [a-z0-9_], starting with a letter");
+    }
+    Ok(())
+}
