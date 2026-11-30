@@ -32,16 +32,17 @@ pgm drop my_feature                                  # or: pgm drop --all [--tem
 | `pgm init` | Write a default `pgm.toml` |
 | `pgm up` | Start the container (creating it if needed), then `sync` |
 | `pgm down [--purge]` | Stop the container. `--purge` also removes the container and its data volume |
-| `pgm sync` | Build missing templates, rebuild templates whose seed files changed, top up standby pools |
-| `pgm status` | Show the container, templates (ready/stale/not built), standby counts and databases |
+| `pgm sync` | Build the template versions for the current seed files, top up standby pools, then `gc` |
+| `pgm status [-A]` | Show the container, templates, standby counts and this worktree's databases (`-A`: every worktree's) |
 | `pgm create <template> [name] [-o url\|name] [--no-refill]` | Create a database and print its URL |
-| `pgm drop <name>... \| --all [--template t]` | Drop databases created by `pgm create` |
+| `pgm drop <name>... \| --all [--template t] [-A]` | Drop databases created by `pgm create`. `--all` only covers this worktree unless you pass `-A` |
+| `pgm gc [--orphans]` | Drop template versions and standbys no worktree uses. `--orphans` also drops databases of deleted worktrees |
 | `pgm url <name>` / `pgm psql [name]` | Print the connection URL / open psql in the container |
 | `pgm fill [template]` | Top up standby pools |
 | `pgm template add <name> <seed.sql>... [-n N]` | Add a template and build it |
 | `pgm template standby <name> <N>` | Change the standby pool size (grows or shrinks immediately) |
-| `pgm template rebuild [name...]` | Rebuild from the seed files (replaces standbys) |
-| `pgm template rm <name>` | Remove the template and its standbys. Databases made from it are kept |
+| `pgm template rebuild [name...]` | Rebuild the current version from the seed files (replaces its standbys) |
+| `pgm template rm <name>` | Remove it from `pgm.toml` and gc versions no other worktree uses. Databases made from it are kept |
 | `pgm template list` | List the configured templates |
 
 ## Config (`pgm.toml`)
@@ -61,20 +62,39 @@ seeds = ["db/schema.sql", "db/seed.sql"]
 standby = 3
 ```
 
+## Worktrees
+
+One container serves every git worktree of a repo, or any set of directories whose `pgm.toml`
+names the same `container`. Since `pgm.toml` is usually checked in, this happens automatically.
+
+- **Templates are versioned by seed hash** (`pgm_tpl_<name>_<hash>`). A worktree whose branch
+  changes the schema gets its own template and standby pool, so it never disturbs the others.
+  Worktrees with identical seeds share one template and pool.
+- **Databases belong to the worktree that created them.** `status` and `drop --all` only cover the
+  current worktree by default. Pass `-A` to include every worktree.
+- **Cleanup.** Each worktree that runs `pgm` is recorded in the container (`pgm_projects` table in
+  the `postgres` database). `pgm gc`, which `sync` and `up` also run, reads every recorded
+  worktree's `pgm.toml` and drops template versions and standbys none of them need. It forgets
+  worktrees whose directory is gone. Their databases are kept until you run `pgm gc --orphans`.
+- Database names are global to the container, so an explicit `pgm create app mydb` in two worktrees
+  will collide. Auto-generated names won't.
+
 ## How it works
 
-- **Templates.** Each seed set is applied to a scratch database (`pgm_build_*`). Only after every
-  file succeeds is the old template swapped out for the new one. The new template is renamed to
-  `pgm_tpl_<name>` and marked `IS_TEMPLATE true, ALLOW_CONNECTIONS false`, so it can't be modified.
-  A failed seed leaves the previous template untouched.
-- **Stale detection.** A hash of the seed files is stored with the template. `pgm status` shows
-  `stale` when a seed file changes, and `pgm sync` / `pgm up` rebuild it.
-- **Standby pool.** Standbys are `CREATE DATABASE pgm_sb_<tpl>_<rand> TEMPLATE pgm_tpl_<tpl>`.
+- **Templates.** Each seed set is applied to a scratch database (`pgm_build_*`). Only once every
+  file succeeds is it renamed to `pgm_tpl_<name>_<hash>` and marked
+  `IS_TEMPLATE true, ALLOW_CONNECTIONS false`, so it can't be modified. A failed seed leaves no
+  partial database behind.
+- **Seed changes.** The hash covers the seed files' paths and contents. When you edit a seed,
+  the next `create` or `sync` builds the new version, and gc drops the old one once no worktree uses it.
+- **Standby pool.** Standbys are `CREATE DATABASE pgm_sb_<tpl>_<rand> TEMPLATE pgm_tpl_<tpl>_<hash>`.
   `pgm create` claims one with an atomic `ALTER DATABASE … RENAME`, so concurrent creates never get
   the same database. It then starts a detached `pgm fill` to replace the one it took (log:
   `$TMPDIR/pgm-<container>.log`). If the pool is empty, `create` clones the template directly.
 - **No state file.** Each database's kind and template are stored in its `COMMENT ON DATABASE`
-  (`pgm:template:…`, `pgm:standby:…`, `pgm:db:…`), so Postgres itself is the source of truth.
+  (`pgm:template:<tpl>:<hash>`, `pgm:standby:…`, `pgm:db:<tpl>:<hash>:<worktree>`), so Postgres
+  itself is the source of truth.
 - Pool refills and template swaps are serialized with a lock file (`$TMPDIR/pgm-<container>.lock`).
 
 There is no daemon. Pools are kept topped up by `up`, `sync`, `fill`, and after every `create`.
+The lock and log in `$TMPDIR` are per container, so every worktree shares them.

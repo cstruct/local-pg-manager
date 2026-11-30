@@ -120,7 +120,7 @@ impl Project {
             h.update((data.len() as u64).to_le_bytes());
             h.update(&data);
         }
-        Ok(h.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect())
+        Ok(h.finalize().iter().take(6).map(|b| format!("{b:02x}")).collect())
     }
 
     /// Lock file used to serialize pool refills for this container.

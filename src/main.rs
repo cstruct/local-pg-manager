@@ -31,9 +31,13 @@ enum Cmd {
     },
     /// Build missing or stale templates and top up all standby pools.
     Sync,
-    /// Show container, templates, standby pools and databases.
+    /// Show container, templates, standby pools and this worktree's databases.
     #[command(alias = "ls")]
-    Status,
+    Status {
+        /// List databases of every worktree using the container.
+        #[arg(long, short = 'A')]
+        all_worktrees: bool,
+    },
     /// Create a database from a template (uses a standby if available) and print its URL.
     Create {
         template: String,
@@ -49,11 +53,20 @@ enum Cmd {
     /// Drop databases created with `pgm create`.
     Drop {
         names: Vec<String>,
-        /// Drop every pgm-created database (optionally only those from --template).
+        /// Drop every database this worktree created (optionally only those from --template).
         #[arg(long, conflicts_with = "names")]
         all: bool,
         #[arg(long, requires = "all")]
         template: Option<String>,
+        /// With --all: include databases created by other worktrees.
+        #[arg(long, short = 'A', requires = "all")]
+        all_worktrees: bool,
+    },
+    /// Drop template versions and standbys that no worktree uses any more.
+    Gc {
+        /// Also drop databases created by worktrees that no longer exist.
+        #[arg(long)]
+        orphans: bool,
     },
     /// Print the connection URL of a database.
     Url { name: String },
@@ -81,7 +94,8 @@ enum TemplateCmd {
     Standby { name: String, count: u32 },
     /// Rebuild templates from their seed files (all, or those given). Replaces standbys.
     Rebuild { names: Vec<String> },
-    /// Remove a template and its standbys. Databases created from it are kept.
+    /// Remove a template from pgm.toml and drop its versions that no other worktree uses.
+    /// Databases created from it are kept.
     Rm { name: String },
     /// List templates.
     #[command(alias = "ls")]
@@ -137,7 +151,7 @@ fn run(cli: Cli) -> Result<()> {
         eprintln!("added template {name} to {CONFIG_FILE}");
         let ops = Ops::new(&project);
         if ops.pg.state()? == ContainerState::Running {
-            if let Err(e) = ops.build_template(name) {
+            if let Err(e) = ops.register().and_then(|_| ops.ensure_template(name)) {
                 let mut project = Project::load(&project.dir)?;
                 project.config.templates.remove(name);
                 project.save()?;
@@ -164,14 +178,15 @@ fn run(cli: Cli) -> Result<()> {
         return Ok(());
     }
     if let Cmd::Template(TemplateCmd::Rm { name }) = &cli.cmd {
+        if project.config.templates.remove(name).is_none() {
+            bail!("unknown template {name}");
+        }
+        project.save()?;
+        eprintln!("removed template {name} from {CONFIG_FILE}");
         let ops = Ops::new(&project);
         if ops.pg.state()? == ContainerState::Running {
-            ops.remove_template(name)?;
+            ops.gc(false)?;
         }
-        if project.config.templates.remove(name).is_some() {
-            project.save()?;
-        }
-        eprintln!("removed template {name}");
         return Ok(());
     }
 
@@ -198,7 +213,7 @@ fn run(cli: Cli) -> Result<()> {
             ops.pg.require_running()?;
             ops.sync()?;
         }
-        Cmd::Status => status(&ops)?,
+        Cmd::Status { all_worktrees } => status(&ops, all_worktrees)?,
         Cmd::Create { template, name, output, no_refill } => {
             ops.pg.require_running()?;
             let name = ops.create(&template, name, !no_refill)?;
@@ -207,12 +222,11 @@ fn run(cli: Cli) -> Result<()> {
                 Output::Name => println!("{name}"),
             }
         }
-        Cmd::Drop { names, all, template } => {
+        Cmd::Drop { names, all, template, all_worktrees } => {
             ops.pg.require_running()?;
             let names = if all {
-                ops.inventory()?
+                ops.databases(all_worktrees)?
                     .into_iter()
-                    .filter(|d| d.kind == ops::Kind::Database)
                     .filter(|d| template.as_ref().is_none_or(|t| &d.template == t))
                     .map(|d| d.name)
                     .collect()
@@ -222,6 +236,18 @@ fn run(cli: Cli) -> Result<()> {
                 names
             };
             ops.drop(&names)?;
+        }
+        Cmd::Gc { orphans } => {
+            ops.pg.require_running()?;
+            ops.register()?;
+            let orphaned = ops.gc(orphans)?;
+            if !orphans && !orphaned.is_empty() {
+                eprintln!(
+                    "{} database(s) belong to worktrees that no longer exist: {} (drop with `pgm gc --orphans`)",
+                    orphaned.len(),
+                    orphaned.join(", ")
+                );
+            }
         }
         Cmd::Url { name } => println!("{}", ops.pg.url(&name)),
         Cmd::Psql { name } => {
@@ -247,8 +273,9 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Template(TemplateCmd::Rebuild { names }) => {
             ops.pg.require_running()?;
             let names = if names.is_empty() { project.config.templates.keys().cloned().collect() } else { names };
+            ops.register()?;
             for t in &names {
-                ops.build_template(t)?;
+                ops.build_template(t, true)?;
                 ops.fill(t)?;
             }
         }
@@ -262,22 +289,52 @@ fn run(cli: Cli) -> Result<()> {
     Ok(())
 }
 
-fn status(ops: &Ops) -> Result<()> {
+fn status(ops: &Ops, all_worktrees: bool) -> Result<()> {
     use std::fmt::Write as _;
     let mut out = String::new();
     let c = &ops.project.config;
     let state = ops.pg.state()?;
     writeln!(out, "container  {} ({:?}, {}, port {})", c.container, state, c.image, c.port)?;
+    writeln!(out, "worktree   {}", ops.owner())?;
     if state == ContainerState::Running {
         let summary = ops.summary()?;
         if summary.is_empty() {
             writeln!(out, "\nno templates (add one with `pgm template add <name> <seed.sql>...`)")?;
         }
-        for (tpl, s) in summary {
-            let want = s.want.map(|w| w.to_string()).unwrap_or("-".into());
-            writeln!(out, "\n{tpl}  [{}]  standby {}/{want}", s.status(), s.standby)?;
-            for db in &s.databases {
-                writeln!(out, "  {db}")?;
+        for (tpl, s) in &summary {
+            let state = match (&s.hash, s.built) {
+                (None, _) => "seed files missing",
+                (Some(_), false) => "not built",
+                (Some(_), true) => "ready",
+            };
+            let hash = s.hash.as_deref().unwrap_or("-");
+            writeln!(out, "\n{tpl}  [{state}]  version {hash}  standby {}/{}", s.standby, s.want)?;
+            if s.other_versions > 0 {
+                writeln!(out, "  ({} other version(s) in use by other worktrees)", s.other_versions)?;
+            }
+            if !all_worktrees {
+                for db in &s.databases {
+                    writeln!(out, "  {db}")?;
+                }
+            }
+        }
+        if all_worktrees {
+            let mut by_owner: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            for db in ops.databases(true)? {
+                let owner = match db.kind {
+                    ops::Kind::Database { owner } => owner.unwrap_or("(unknown)".into()),
+                    _ => continue,
+                };
+                by_owner.entry(owner).or_default().push(format!("{}  ({})", db.name, db.template));
+            }
+            for project in ops.projects()? {
+                by_owner.entry(project).or_default();
+            }
+            for (owner, dbs) in by_owner {
+                writeln!(out, "\n{owner}")?;
+                for db in dbs {
+                    writeln!(out, "  {db}")?;
+                }
             }
         }
     }
