@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-04
+
 ### Added
 
 - Clients in containers, such as CI jobs on a Forgejo or act runner, can create databases from a
