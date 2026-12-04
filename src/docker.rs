@@ -235,7 +235,12 @@ impl<'a> Pg<'a> {
         .into_iter()
         .chain(c.command.iter().cloned())
         .chain(c.env.iter().map(|(k, v)| format!("{k}={v}")))
-        {
+        // Only when set, so containers created without it keep their fingerprint.
+        .chain(
+            self.project
+                .pg_socket_dir()
+                .map(|d| format!("socket={}", d.display())),
+        ) {
             h.update(part.as_bytes());
             h.update([0]);
         }
@@ -266,6 +271,12 @@ impl<'a> Pg<'a> {
             ]);
         for (k, v) in &c.env {
             cmd.args(["-e", &format!("{k}={v}")]);
+        }
+        if let Some(dir) = self.project.pg_socket_dir() {
+            // Create it as the invoking user rather than letting docker create it as root;
+            // the image's entrypoint makes it world-writable for postgres.
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            cmd.args(["-v", &format!("{}:/var/run/postgresql", dir.display())]);
         }
         if !c.volume.is_empty() {
             cmd.args([
@@ -467,11 +478,37 @@ impl<'a> Pg<'a> {
         Ok(())
     }
 
+    /// Connection URL for `db`. When the container's unix socket is published under
+    /// `PGM_RUNTIME_DIR` and reachable here, the URL goes through it, so it also works inside
+    /// containers that mount that directory at the same path.
     pub fn url(&self, db: &str) -> String {
         let c = self.cfg;
+        if let Some(dir) = self.project.pg_socket_dir()
+            && dir.join(".s.PGSQL.5432").exists()
+        {
+            return format!(
+                "postgres://{}:{}@/{}?host={}&port=5432",
+                c.user,
+                c.password,
+                db,
+                url_escape(&dir.to_string_lossy())
+            );
+        }
         format!(
             "postgres://{}:{}@localhost:{}/{}?sslmode=disable",
             c.user, c.password, c.port, db
         )
     }
+}
+
+/// Percent-encode everything but unreserved characters and `/`.
+fn url_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
