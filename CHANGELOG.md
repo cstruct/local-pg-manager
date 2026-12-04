@@ -5,6 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Clients in containers, such as CI jobs on a Forgejo or act runner, can create databases from a
+  daemon on the host. `PGM_RUNTIME_DIR` moves the daemon socket, lock and log to a directory
+  that job containers mount, and publishes the container's Postgres socket there, so URLs go
+  through it. Such clients get databases from template versions built on the host, by seed hash.
+  `status` and `drop` work through the daemon too, per job container, and the daemon drops
+  databases jobs leave behind after `PGM_REMOTE_TTL` (default 12h).
+
 ## [0.2.0] - 2026-11-30
 
 ### Added

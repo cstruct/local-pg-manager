@@ -152,8 +152,64 @@ stops it. While it runs:
 - If worktrees share a template version but set different `standby` counts, the largest wins.
 - `gc` runs every minute.
 
-Socket and log: `$TMPDIR/pgm-<container>.sock` and `$TMPDIR/pgm-<container>.log`. After
+Socket and log: `$TMPDIR/pgm-<container>.sock` and `$TMPDIR/pgm-<container>.log` (or under
+`PGM_RUNTIME_DIR`, see below). After
 rebuilding `pgm`, restart the daemon with `pgm daemon stop && pgm daemon start`.
+
+## CI runners: tests in containers
+
+On a CI machine that runs jobs in containers (a Forgejo runner, act, and so on), `pgm` can run
+on the host and hand databases to the job containers. This needs a Linux host: unix sockets
+don't work across Docker Desktop's bind mounts.
+
+**On the host**
+
+1. Set `PGM_RUNTIME_DIR` to an absolute path, such as `/run/pgm`, for every `pgm` invocation on
+   the host (in the runner's service environment or `/etc/environment`). The daemon socket, lock
+   and log go there, and the container's Postgres socket directory is published at
+   `$PGM_RUNTIME_DIR/pg-<container>`. Setting or changing it recreates the container on the
+   next `pgm up`; the data volume is kept.
+2. Keep a checkout of the repository on the host and run `pgm up` in it. Templates are built
+   from the seed files on the host only, so jobs get databases for the template versions that
+   this checkout (or any other registered checkout on the host) uses. Keep it current, for
+   example with a `git pull` from cron; the daemon picks up seed changes within seconds.
+3. Mount the directory into job containers **at the same path**. For a Forgejo runner, in its
+   `config.yml`:
+
+   ```yaml
+   container:
+     valid_volumes: ["/run/pgm"]
+     options: -v /run/pgm:/run/pgm
+   ```
+
+   The directory's permissions decide who can use the daemon, which serves anyone who can reach
+   its socket.
+
+**In the job**
+
+Put the `pgm` binary in the job image (or download a release in a step), set
+`PGM_RUNTIME_DIR=/run/pgm` and run `pgm create` in the checkout, as usual:
+
+```sh
+export DATABASE_URL=$(pgm create app)
+# postgres://postgres:postgres@/app_x1y2z3ab?host=/run/pgm/pg-pgm-postgres&port=5432
+```
+
+- The job's `pgm.toml` must name the same container, user and password as the host's, which it
+  does when it's the same repository.
+- The daemon can't read the job's files, so `create` identifies the template version by the
+  hash of the job's seed files. If no checkout on the host has built that version (the branch
+  changes the schema, say), `create` fails rather than building it.
+- With `PGM_RUNTIME_DIR` set, `create` and `url` return a URL that goes through the Postgres
+  unix socket (`?host=<dir>`), on the host too. libpq-based clients, psycopg, node-postgres and
+  sqlx accept that; JDBC doesn't.
+- `status` and `drop` also go through the daemon. A job's databases are told apart from other
+  jobs' by the container's host name (its container ID), since every job checks out to the same
+  path: `drop --all` only drops this container's databases, and `status -A` shows everyone's.
+  The other commands need Docker and don't work in the job.
+- Databases a job doesn't drop are dropped by the daemon once they're older than
+  `PGM_REMOTE_TTL` (default `12h`; also `90m`, `2d`, ...; set it where the daemon starts), so
+  cancelled jobs don't leave them behind.
 
 ## How it works
 
@@ -175,6 +231,10 @@ rebuilding `pgm`, restart the daemon with `pgm daemon stop && pgm daemon start`.
   files and anything else go through `psql` inside the container (`docker exec`), so seeds can
   use psql meta-commands.
 - Pool refills and template swaps are serialized with a lock file (`$TMPDIR/pgm-<container>.lock`).
+- `create` sends the daemon its project directory and the device and inode of its `pgm.toml`.
+  If the daemon sees a different file there, or none, the client is on another machine or in a
+  container: it sends the template's hash instead, and the daemon only hands out an already
+  built version. `status` and `drop` ask the same way, and then go through the daemon too.
 
 Without the daemon, pools are topped up by `up`, `sync`, `fill`, and a background
 `pgm fill` after every `create`.
@@ -188,6 +248,7 @@ Tools are pinned in `mise.toml`; `mise install` sets them up.
 mise run lint   # rustfmt, clippy, actionlint
 mise run test   # unit tests
 mise run e2e    # builds the release binary and drives it against a throwaway container in Docker
+                # (on Linux, also tests clients in job containers: tests/e2e-container.sh)
 ```
 
 CI (`.github/workflows/ci.yml`) runs all three on pull requests and pushes to `main`.

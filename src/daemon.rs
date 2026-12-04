@@ -9,7 +9,7 @@
 
 use crate::config::Project;
 use crate::docker::{Conn, ContainerState, new_conn};
-use crate::ops::Ops;
+use crate::ops::{Kind, Ops, remote_client};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,9 +32,53 @@ pub enum Request {
         name: Option<String>,
         #[serde(default)]
         replace: bool,
+        /// `config::config_id` of the client's pgm.toml. If the daemon doesn't see the same
+        /// file at `dir` (the client runs in a container, say), it answers `remote`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config_id: Option<String>,
+        /// The client's version of the template, sent after `remote`. The database is
+        /// then created from the already built template version with this hash.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hash: Option<String>,
+        /// `config::client_id`, which tells remote clients with the same `dir` apart.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
     },
+    /// Is `dir` the client's project on this machine? Answers `remote` if not.
+    Probe {
+        dir: PathBuf,
+        config_id: String,
+    },
+    /// Drop databases for a remote client: `names`, or with `all` those it created
+    /// (`all_worktrees`: every pgm-created database), optionally only from `template`.
+    Drop {
+        dir: PathBuf,
+        client: String,
+        #[serde(default)]
+        names: Vec<String>,
+        #[serde(default)]
+        all: bool,
+        #[serde(default)]
+        template: Option<String>,
+        #[serde(default)]
+        all_worktrees: bool,
+    },
+    /// List every pgm-managed database, for `status` in a remote client.
+    Inventory,
     Ping,
     Stop,
+}
+
+/// A pgm-managed database, as `Inventory` reports it.
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DbInfo {
+    pub name: String,
+    pub template: String,
+    pub hash: String,
+    /// template, standby, building or database.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -46,14 +90,51 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// `dir` isn't the client's project on this machine; for `Create`, send the template's
+    /// hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory: Option<Vec<DbInfo>>,
+}
+
+/// Whether a daemon is running whose machine doesn't see this project's directory, so
+/// commands have to go through it rather than to Docker.
+pub fn is_remote(project: &Project) -> bool {
+    let Some(config_id) = crate::config::config_id(&project.dir) else {
+        return false;
+    };
+    let req = Request::Probe {
+        dir: project.dir.clone(),
+        config_id,
+    };
+    matches!(
+        request(project, &req),
+        Ok(Some(Response { remote: true, .. }))
+    )
+}
+
+/// Send a request and turn an error answer (or no daemon) into an error.
+pub fn call(project: &Project, req: &Request) -> Result<Response> {
+    match request(project, req)? {
+        Some(r) if r.ok => Ok(r),
+        Some(r) => bail!(
+            "{}",
+            r.error
+                .unwrap_or_else(|| "the daemon refused the request".into())
+        ),
+        None => bail!("the daemon stopped"),
+    }
 }
 
 pub fn socket_path(project: &Project) -> PathBuf {
-    std::env::temp_dir().join(format!("pgm-{}.sock", project.config.container))
+    crate::config::runtime_dir().join(format!("pgm-{}.sock", project.config.container))
 }
 
 pub fn log_path(project: &Project) -> PathBuf {
-    std::env::temp_dir().join(format!("pgm-{}.log", project.config.container))
+    project.log_path()
 }
 
 /// Send a request to the daemon. Returns None if no daemon is listening.
@@ -144,6 +225,13 @@ pub fn run(project: Project) -> Result<()> {
     let _ = std::fs::remove_file(&path);
     let listener =
         UnixListener::bind(&path).with_context(|| format!("binding {}", path.display()))?;
+    if crate::config::runtime_dir_env().is_some() {
+        // Let job containers that run as another user connect; the runtime directory's own
+        // permissions decide who can reach the socket.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666))
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+    }
     log(format!(
         "pgm daemon {} listening on {}",
         std::process::id(),
@@ -200,8 +288,17 @@ fn handle(
             template,
             name,
             replace,
-        } => match create(project, conn, &dir, &template, name, replace) {
-            Ok(name) => {
+            config_id,
+            hash,
+            client,
+        } => match create(
+            project, conn, &dir, &template, name, replace, config_id, hash, client,
+        ) {
+            Ok(None) => Response {
+                remote: true,
+                ..Default::default()
+            },
+            Ok(Some(name)) => {
                 let _ = wake.send(());
                 Response {
                     ok: true,
@@ -211,6 +308,83 @@ fn handle(
             }
             Err(e) => Response {
                 ok: false,
+                error: Some(format!("{e:#}")),
+                ..Default::default()
+            },
+        },
+        Request::Probe { dir, config_id } => Response {
+            ok: true,
+            remote: crate::config::config_id(&dir).as_ref() != Some(&config_id),
+            ..Default::default()
+        },
+        Request::Drop {
+            dir,
+            client,
+            names,
+            all,
+            template,
+            all_worktrees,
+        } => {
+            let me = format!("{client}:{}", dir.display());
+            let ops = Ops::with_conn(project, conn.clone());
+            let names = if all {
+                ops.inventory().map(|inv| {
+                    inv.into_iter()
+                        .filter(|d| match &d.kind {
+                            Kind::Database { owner } => {
+                                all_worktrees
+                                    || owner.as_deref().and_then(remote_client) == Some(&me)
+                            }
+                            _ => false,
+                        })
+                        .filter(|d| template.as_ref().is_none_or(|t| &d.template == t))
+                        .map(|d| d.name)
+                        .collect()
+                })
+            } else {
+                Ok(names)
+            };
+            match names.and_then(|names| ops.drop(&names).map(|_| names)) {
+                Ok(dropped) => {
+                    let _ = wake.send(());
+                    log(format!("dropped {dropped:?} for {me}"));
+                    Response {
+                        ok: true,
+                        dropped,
+                        ..Default::default()
+                    }
+                }
+                Err(e) => Response {
+                    error: Some(format!("{e:#}")),
+                    ..Default::default()
+                },
+            }
+        }
+        Request::Inventory => match Ops::with_conn(project, conn.clone()).inventory() {
+            Ok(inv) => Response {
+                ok: true,
+                inventory: Some(
+                    inv.into_iter()
+                        .map(|d| {
+                            let (kind, owner) = match d.kind {
+                                Kind::Template => ("template", None),
+                                Kind::Standby => ("standby", None),
+                                Kind::Building { .. } => ("building", None),
+                                Kind::Database { owner } => ("database", owner),
+                            };
+                            DbInfo {
+                                name: d.name,
+                                template: d.template,
+                                hash: d.hash,
+                                kind: kind.into(),
+                                owner,
+                            }
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            },
+            Err(e) => Response {
                 error: Some(format!("{e:#}")),
                 ..Default::default()
             },
@@ -227,6 +401,8 @@ fn handle(
     Ok(())
 }
 
+/// Returns None when the client has to send its template hash first.
+#[allow(clippy::too_many_arguments)]
 fn create(
     daemon: &Project,
     conn: &Conn,
@@ -234,24 +410,94 @@ fn create(
     template: &str,
     name: Option<String>,
     replace: bool,
-) -> Result<String> {
-    let project = Project::load(dir)?;
-    if project.config.container != daemon.config.container {
-        bail!(
-            "{} uses container {}, not {}",
-            dir.display(),
-            project.config.container,
-            daemon.config.container
-        );
-    }
+    config_id: Option<String>,
+    hash: Option<String>,
+    client: Option<String>,
+) -> Result<Option<String>> {
     let started = Instant::now();
-    let name = Ops::with_conn(&project, conn.clone()).create(template, name, replace, false)?;
+    let local = Project::load(dir);
+    // Serve from the client's directory when it is the one here, or holds the version the
+    // client asked for.
+    let use_local = match (&hash, &config_id) {
+        (Some(h), _) => local.as_ref().is_ok_and(|p| {
+            p.config.container == daemon.config.container
+                && p.template(template)
+                    .and_then(|t| p.seed_hash(t))
+                    .is_ok_and(|mine| &mine == h)
+        }),
+        (None, Some(id)) => {
+            if crate::config::config_id(dir).as_ref() != Some(id) {
+                return Ok(None);
+            }
+            true
+        }
+        // Clients from before config_id.
+        (None, None) => true,
+    };
+    let name = if use_local {
+        let project = local?;
+        if project.config.container != daemon.config.container {
+            bail!(
+                "{} uses container {}, not {}",
+                dir.display(),
+                project.config.container,
+                daemon.config.container
+            );
+        }
+        Ops::with_conn(&project, conn.clone()).create(template, name, replace, false)?
+    } else {
+        let hash = hash.unwrap_or_default();
+        Ops::with_conn(daemon, conn.clone()).create_remote(
+            template,
+            &hash,
+            name,
+            replace,
+            &format!(
+                "{}:{}",
+                client.as_deref().unwrap_or("unknown"),
+                dir.display()
+            ),
+        )?
+    };
     log(format!(
-        "created {name} for {} in {:?}",
+        "created {name} for {}{} in {:?}",
         dir.display(),
+        if use_local { "" } else { " (remote)" },
         started.elapsed()
     ));
-    Ok(name)
+    Ok(Some(name))
+}
+
+/// How long databases created for remote clients live: `PGM_REMOTE_TTL`, a number with an
+/// optional s/m/h/d unit (default: 12h).
+fn remote_ttl() -> Duration {
+    const DEFAULT: Duration = Duration::from_secs(12 * 3600);
+    let Ok(v) = std::env::var("PGM_REMOTE_TTL") else {
+        return DEFAULT;
+    };
+    match parse_duration(&v) {
+        Some(d) => d,
+        None => {
+            log(format!(
+                "ignoring PGM_REMOTE_TTL={v}: use e.g. 90m, 12h or 2d"
+            ));
+            DEFAULT
+        }
+    }
+}
+
+fn parse_duration(s: &str) -> Option<Duration> {
+    let s = s.trim();
+    let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let n: u64 = num.parse().ok()?;
+    let secs = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86400,
+        _ => return None,
+    };
+    Some(Duration::from_secs(n * secs))
 }
 
 fn reconcile_loop(project: Project, wakeups: Receiver<()>) {
@@ -259,6 +505,7 @@ fn reconcile_loop(project: Project, wakeups: Receiver<()>) {
     // Template versions whose build failed; not retried until the seed files change.
     let mut failed: BTreeSet<(PathBuf, String, String)> = BTreeSet::new();
     let mut last_gc: Option<Instant> = None;
+    let ttl = remote_ttl();
     loop {
         let ops = Ops::with_conn(&project, conn.clone());
         if matches!(ops.pg.state(), Ok(ContainerState::Running)) {
@@ -269,6 +516,9 @@ fn reconcile_loop(project: Project, wakeups: Receiver<()>) {
                 last_gc = Some(Instant::now());
                 if let Err(e) = ops.gc(false) {
                     log(format!("gc: {e:#}"));
+                }
+                if let Err(e) = ops.expire_remote(ttl) {
+                    log(format!("expire: {e:#}"));
                 }
             }
         }
@@ -318,4 +568,19 @@ fn reconcile(
         ops.fill_version(&tpl, &hash, n)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations() {
+        assert_eq!(parse_duration("90"), Some(Duration::from_secs(90)));
+        assert_eq!(parse_duration("90m"), Some(Duration::from_secs(5400)));
+        assert_eq!(parse_duration("12h"), Some(Duration::from_secs(43200)));
+        assert_eq!(parse_duration("2d"), Some(Duration::from_secs(172800)));
+        assert_eq!(parse_duration("h"), None);
+        assert_eq!(parse_duration("1w"), None);
+    }
 }

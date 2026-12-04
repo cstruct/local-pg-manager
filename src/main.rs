@@ -139,6 +139,7 @@ fn main() {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    config::check_env()?;
     if let Cmd::Init = cli.cmd {
         let path = std::env::current_dir()?.join(CONFIG_FILE);
         if path.exists() {
@@ -295,6 +296,9 @@ fn run(cli: Cli) -> Result<()> {
             ops.pg.require_running()?;
             ops.sync()?;
         }
+        Cmd::Status { all_worktrees } if daemon::is_remote(&project) => {
+            remote_status(&ops, all_worktrees)?
+        }
         Cmd::Status { all_worktrees } => status(&ops, all_worktrees)?,
         Cmd::Create {
             template,
@@ -303,13 +307,26 @@ fn run(cli: Cli) -> Result<()> {
             no_refill,
             replace,
         } => {
-            let req = daemon::Request::Create {
+            let mut req = daemon::Request::Create {
                 dir: project.dir.clone(),
                 template: template.clone(),
                 name: name.clone(),
                 replace,
+                config_id: config::config_id(&project.dir),
+                hash: None,
+                client: None,
             };
-            let name = match daemon::request(&project, &req)? {
+            let mut resp = daemon::request(&project, &req)?;
+            // The daemon can't see this project (we're in a container, say): identify the
+            // template version by hash instead.
+            if let Some(daemon::Response { remote: true, .. }) = resp {
+                if let daemon::Request::Create { hash, client, .. } = &mut req {
+                    *hash = Some(ops.hash(&template)?);
+                    *client = Some(config::client_id());
+                }
+                resp = daemon::request(&project, &req)?;
+            }
+            let name = match resp {
                 Some(daemon::Response {
                     ok: true,
                     name: Some(name),
@@ -336,6 +353,26 @@ fn run(cli: Cli) -> Result<()> {
             template,
             all_worktrees,
         } => {
+            if !all && names.is_empty() {
+                bail!("give database names or --all");
+            }
+            if daemon::is_remote(&project) {
+                let resp = daemon::call(
+                    &project,
+                    &daemon::Request::Drop {
+                        dir: project.dir.clone(),
+                        client: config::client_id(),
+                        names,
+                        all,
+                        template,
+                        all_worktrees,
+                    },
+                )?;
+                for name in resp.dropped {
+                    eprintln!("dropped {name}");
+                }
+                return Ok(());
+            }
             ops.pg.require_running()?;
             let names = if all {
                 ops.databases(all_worktrees)?
@@ -403,6 +440,74 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+/// `status` for a client whose project the daemon's machine can't see (in a CI job
+/// container, say): everything comes from the daemon.
+fn remote_status(ops: &Ops, all_worktrees: bool) -> Result<()> {
+    use std::fmt::Write as _;
+    let project = ops.project;
+    let c = &project.config;
+    let client = config::client_id();
+    let me = format!("{client}:{}", ops.owner());
+    let inv = daemon::call(project, &daemon::Request::Inventory)?
+        .inventory
+        .unwrap_or_default();
+    let pid = daemon::running_pid(project).map_or("?".into(), |p| p.to_string());
+    let mut out = String::new();
+    writeln!(
+        out,
+        "container  {} (through the daemon, pid {pid})",
+        c.container
+    )?;
+    writeln!(out, "worktree   {} (remote client {client})", ops.owner())?;
+    let mine = |d: &&daemon::DbInfo| d.owner.as_deref().and_then(ops::remote_client) == Some(&me);
+    for (tpl, tcfg) in &c.templates {
+        let hash = project.seed_hash(tcfg).ok();
+        let cur = |d: &&daemon::DbInfo| d.template == *tpl && hash.as_deref() == Some(&d.hash);
+        let built = inv.iter().filter(cur).any(|d| d.kind == "template");
+        let state = match (&hash, built) {
+            (None, _) => "seed files missing",
+            (Some(_), false) => "not built on the host",
+            (Some(_), true) => "ready",
+        };
+        let standby = inv
+            .iter()
+            .filter(cur)
+            .filter(|d| d.kind == "standby")
+            .count();
+        writeln!(
+            out,
+            "\n{tpl}  [{state}]  version {}  standby {standby}",
+            hash.as_deref().unwrap_or("-")
+        )?;
+        if !all_worktrees {
+            for d in inv
+                .iter()
+                .filter(|d| d.template == *tpl && d.kind == "database")
+                .filter(mine)
+            {
+                writeln!(out, "  {}", d.name)?;
+            }
+        }
+    }
+    if all_worktrees {
+        let mut by_owner: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+        for d in inv.iter().filter(|d| d.kind == "database") {
+            by_owner
+                .entry(d.owner.clone().unwrap_or("(unknown)".into()))
+                .or_default()
+                .push(format!("{}  ({})", d.name, d.template));
+        }
+        for (owner, dbs) in by_owner {
+            writeln!(out, "\n{owner}")?;
+            for db in dbs {
+                writeln!(out, "  {db}")?;
+            }
+        }
+    }
+    let _ = std::io::Write::write_all(&mut std::io::stdout(), out.as_bytes());
     Ok(())
 }
 

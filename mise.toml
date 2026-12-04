@@ -22,7 +22,12 @@ run = "cargo test --locked"
 
 [tasks.e2e]
 description = "Run the end-to-end smoke test against a throwaway Postgres container in Docker"
-run = ["cargo build --locked --release", "tests/e2e.sh target/release/pgm"]
+run = [
+    "cargo build --locked --release",
+    "tests/e2e.sh target/release/pgm",
+    # Linux only; skips itself elsewhere.
+    "tests/e2e-container.sh target/release/pgm",
+]
 
 [tasks.install]
 description = "Install pgm into ~/.cargo/bin, then restart running daemons yourself with `pgm daemon stop && pgm daemon start`"

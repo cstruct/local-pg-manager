@@ -241,8 +241,86 @@ impl Project {
 
     /// Lock file used to serialize pool refills for this container.
     pub fn lock_path(&self) -> PathBuf {
-        std::env::temp_dir().join(format!("pgm-{}.lock", self.config.container))
+        runtime_dir().join(format!("pgm-{}.lock", self.config.container))
     }
+
+    /// Daemon log, shared by every worktree using the container.
+    pub fn log_path(&self) -> PathBuf {
+        runtime_dir().join(format!("pgm-{}.log", self.config.container))
+    }
+
+    /// Host directory the container's Postgres unix socket is published in. Only set when
+    /// `PGM_RUNTIME_DIR` is, so containers on another machine can mount it.
+    pub fn pg_socket_dir(&self) -> Option<PathBuf> {
+        runtime_dir_env().map(|d| d.join(format!("pg-{}", self.config.container)))
+    }
+}
+
+pub const RUNTIME_DIR_ENV: &str = "PGM_RUNTIME_DIR";
+
+/// `PGM_RUNTIME_DIR`, if set (`check_env` makes sure it's absolute).
+pub fn runtime_dir_env() -> Option<PathBuf> {
+    std::env::var_os(RUNTIME_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Where the daemon socket, lock and log live: `PGM_RUNTIME_DIR`, or the temp directory.
+pub fn runtime_dir() -> PathBuf {
+    match runtime_dir_env() {
+        Some(dir) => {
+            let _ = std::fs::create_dir_all(&dir);
+            dir
+        }
+        None => std::env::temp_dir(),
+    }
+}
+
+/// Identifies the file `dir/pgm.toml` (device and inode), so the daemon can tell whether a
+/// client's project directory is the same one it sees, rather than just the same path.
+pub fn config_id(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(dir.join(CONFIG_FILE)).ok()?;
+    Some(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
+/// Identifies this client among others that share a project path, such as CI job containers
+/// that all check out to the same directory: the host name, which Docker sets to the
+/// container's ID.
+pub fn client_id() -> String {
+    let name = std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| {
+            std::process::Command::new("hostname")
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        })
+        .unwrap_or_default();
+    let name: String = name
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if name.is_empty() {
+        "unknown".into()
+    } else {
+        name
+    }
+}
+
+/// Validate environment settings once, up front.
+pub fn check_env() -> Result<()> {
+    if let Some(dir) = runtime_dir_env()
+        && !dir.is_absolute()
+    {
+        bail!(
+            "{RUNTIME_DIR_ENV} must be an absolute path, not {}",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 /// SHA-256 of a file, cached by (path, mtime, size) so the daemon can re-check seed files

@@ -13,6 +13,7 @@
 //! | standby  | `pgm_sb_<tpl>_<rand>`      | `pgm:standby:<tpl>:<hash>`               |
 //! | building | `pgm_build_<tpl>_<rand>`   | `pgm:building:<tpl>:<hash>:<pid>`        |
 //! | database | anything                   | `pgm:db:<tpl>:<hash>:<project dir>`      |
+//! | remote   | anything                   | `pgm:db:<tpl>:<hash>:remote:<time>:<dir>` |
 //!
 //! Projects that use the container are recorded in the `pgm_projects` table (in the `postgres`
 //! database) so `gc` can tell which template versions are still needed.
@@ -68,6 +69,28 @@ fn rand_suffix() -> String {
             c
         })
         .collect()
+}
+
+/// Owner prefix of databases created for clients on other machines:
+/// `remote:<unix time>:<client id>:<client project dir>`.
+pub const REMOTE_OWNER: &str = "remote:";
+
+/// Creation time of a database created by `create_remote`, from its owner.
+fn remote_created(owner: &str) -> Option<u64> {
+    owner
+        .strip_prefix(REMOTE_OWNER)?
+        .split(':')
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// The `<client id>:<client project dir>` part of a remote database's owner.
+pub fn remote_client(owner: &str) -> Option<&str> {
+    owner
+        .strip_prefix(REMOTE_OWNER)?
+        .split_once(':')
+        .map(|(_, c)| c)
 }
 
 fn ident(name: &str) -> String {
@@ -394,7 +417,7 @@ impl<'a> Ops<'a> {
 
     /// Refill pools in a detached child process so `create` returns immediately.
     pub fn fill_in_background(&self, tpl: &str) {
-        let log = std::env::temp_dir().join(format!("pgm-{}.log", self.project.config.container));
+        let log = self.project.log_path();
         let stderr = File::options()
             .create(true)
             .append(true)
@@ -516,6 +539,54 @@ impl<'a> Ops<'a> {
     ) -> Result<String> {
         validate_name(tpl)?;
         let tcfg = self.project.template(tpl)?;
+        let name = self.reserve_name(tpl, name, replace)?;
+        self.register()?;
+        let hash = self.ensure_template(tpl)?;
+        self.claim(tpl, &hash, &name, &self.owner())?;
+        if refill && tcfg.standby > 0 {
+            self.fill_in_background(tpl);
+        }
+        Ok(name)
+    }
+
+    /// Hand out a database from an already built template version, for a client whose
+    /// project directory isn't on this machine (e.g. a CI job in a container). Its seed
+    /// files can't be read here, so the version must have been built from a local checkout.
+    /// The database's owner records `client` (`<client id>:<project dir>`) and the creation
+    /// time, so `expire_remote` can drop it later.
+    pub fn create_remote(
+        &self,
+        tpl: &str,
+        hash: &str,
+        name: Option<String>,
+        replace: bool,
+        client: &str,
+    ) -> Result<String> {
+        validate_name(tpl)?;
+        if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            bail!("invalid template version `{hash}`");
+        }
+        let built = self
+            .inventory()?
+            .iter()
+            .any(|d| d.kind == Kind::Template && d.is(tpl, hash));
+        if !built {
+            bail!(
+                "template {tpl} version {hash} isn't built on the daemon's host; it is only built \
+                 for seed files a checkout there uses (run `pgm sync` in a checkout of this commit)"
+            );
+        }
+        let name = self.reserve_name(tpl, name, replace)?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.claim(tpl, hash, &name, &format!("{REMOTE_OWNER}{now}:{client}"))?;
+        Ok(name)
+    }
+
+    /// Pick the new database's name, dropping an existing one with `replace`.
+    fn reserve_name(&self, tpl: &str, name: Option<String>, replace: bool) -> Result<String> {
         let name = match name {
             Some(n) => n,
             None => format!("{tpl}_{}", rand_suffix()),
@@ -538,14 +609,16 @@ impl<'a> Ops<'a> {
             }
             self.drop_db(&name)?;
         }
-        self.register()?;
-        let hash = self.ensure_template(tpl)?;
+        Ok(name)
+    }
 
+    /// Turn a standby of `tpl`/`hash` into `name`, or clone the template if none is left.
+    fn claim(&self, tpl: &str, hash: &str, name: &str, owner: &str) -> Result<()> {
         let mut claimed = false;
         for sb in self
             .inventory()?
             .iter()
-            .filter(|d| d.kind == Kind::Standby && d.is(tpl, &hash))
+            .filter(|d| d.kind == Kind::Standby && d.is(tpl, hash))
         {
             // Rename is atomic: if another process claimed this one first, it no longer exists.
             if self
@@ -555,7 +628,7 @@ impl<'a> Ops<'a> {
                     &format!(
                         "ALTER DATABASE {} RENAME TO {};",
                         ident(&sb.name),
-                        ident(&name)
+                        ident(name)
                     ),
                 )
                 .is_ok()
@@ -569,21 +642,36 @@ impl<'a> Ops<'a> {
                 "postgres",
                 &format!(
                     "CREATE DATABASE {} TEMPLATE {};",
-                    ident(&name),
-                    ident(&template_db(tpl, &hash))
+                    ident(name),
+                    ident(&template_db(tpl, hash))
                 ),
             )?;
         }
-        let comment = literal(&format!("pgm:db:{tpl}:{hash}:{}", self.owner()));
+        let comment = literal(&format!("pgm:db:{tpl}:{hash}:{owner}"));
         self.pg.exec(
             "postgres",
-            &format!("COMMENT ON DATABASE {} IS {comment};", ident(&name)),
-        )?;
+            &format!("COMMENT ON DATABASE {} IS {comment};", ident(name)),
+        )
+    }
 
-        if refill && tcfg.standby > 0 {
-            self.fill_in_background(tpl);
+    /// Drop databases handed out by `create_remote` more than `ttl` ago.
+    pub fn expire_remote(&self, ttl: std::time::Duration) -> Result<()> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        for db in self.inventory()? {
+            let Kind::Database { owner: Some(owner) } = &db.kind else {
+                continue;
+            };
+            let Some(created) = remote_created(owner) else {
+                continue;
+            };
+            if now.saturating_sub(created) > ttl.as_secs() {
+                eprintln!("expiring {} (created by {owner})", db.name);
+                self.drop_db(&db.name)?;
+            }
         }
-        Ok(name)
+        Ok(())
     }
 
     pub fn drop(&self, names: &[String]) -> Result<()> {
@@ -667,4 +755,24 @@ pub struct Summary {
     pub standby: usize,
     pub other_versions: usize,
     pub databases: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_owner_time() {
+        assert_eq!(
+            remote_created("remote:1700000000:/workspace/a:b"),
+            Some(1700000000)
+        );
+        assert_eq!(remote_created("/home/me/project"), None);
+        assert_eq!(remote_created("remote:x:/w"), None);
+        assert_eq!(
+            remote_client("remote:1700000000:abc123:/workspace/a:b"),
+            Some("abc123:/workspace/a:b")
+        );
+        assert_eq!(remote_client("/home/me/project"), None);
+    }
 }
